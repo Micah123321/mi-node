@@ -23,10 +23,36 @@ Device sync from the panel uses real account IDs. `billing_node_id` is preserved
 as metadata and participates in user change detection.
 
 A remove delta naming a real account expands to its authentication aliases;
-a delta naming a child authentication ID removes only that identity. Sing-box
-can close tracked TCP connections for a parent UUID across its account aliases.
-UDP force-close and Xray connection termination retain their existing kernel
-limitations; Xray device admission retains its existing TCP-only IP tracking.
+a delta naming a child authentication ID removes only that identity. Both
+kernels close tracked TCP and UDP streams when an identity is removed or its
+credential changes, while preserving the counters for already-transferred
+bytes. Closing a known parent UUID also covers its account aliases. Xray
+device admission retains its existing TCP-only IP tracking.
+
+## Quota revocation and reconciliation
+
+The panel remains the authority for account eligibility and billing rates.
+Node accounting reports and panel quota checks are asynchronous: bytes sent
+before a revocation reaches the node must still be reported and billed.
+Stopping a user never resets the counters or truncates the historical ledger.
+
+WebSocket updates remain the normal control path. Every five minutes, both
+standalone and machine-mode nodes request an unconditional REST configuration
+and user snapshot, clearing ETags inside the polling path. A request received
+during a poll remains pending for a later snapshot. Poll results that precede
+a newer WebSocket state event are discarded, including same-value events.
+
+A failed removal must retain the desired revoked state. If hot replacement
+and restart both fail, the service stops the kernel until it can install the
+authoritative user set; it never restores the withdrawn credentials. This
+exceptional recovery can interrupt other connections on that node. Protocols
+with native hot updates preserve other users' connections during normal
+removals; the revoked user's final bytes remain in the accounting counters.
+
+Deploy the matching panel and node fixes together. Restart the panel WebSocket
+worker and queue workers after updating PHP, keep the scheduler running, and
+roll out the new node binary to every runtime, including machine mode. This
+change requires no schema migration or user-facing frontend rebuild.
 
 ## Delivery and recovery
 

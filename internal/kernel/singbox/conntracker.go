@@ -141,6 +141,7 @@ type ConnTracker struct {
 	uuidMap    map[string]int      // UUID → userID (for lookup in RoutedConnection)
 	connMap    map[string]net.Conn // connID → conn (only for force-close support)
 	connPeak   int                 // highest occupancy since the last index rebuild
+	packetMap  map[string]*trackedPacketConn
 
 	idCounter atomic.Int64
 
@@ -171,6 +172,7 @@ func NewConnTracker(_ int) *ConnTracker {
 		accountIDs:    make(map[int]int),
 		accounts:      make(map[int]*userStats),
 		connMap:       make(map[string]net.Conn),
+		packetMap:     make(map[string]*trackedPacketConn),
 		globalDevices: make(map[int]map[string]bool),
 	}
 }
@@ -194,7 +196,13 @@ func (t *ConnTracker) SetDeviceLimitFunc(fn func(uuid string) (int, bool)) {
 // their stats until their connections drain.
 func (t *ConnTracker) SetUserMap(m map[string]int, billing ...map[int]int) {
 	t.usersMu.Lock()
-	t.uuidMap = m
+	// Publish the admission barrier before collecting old streams. Close outside
+	// usersMu: Close removes its own index entry. Counters survive revocation.
+	next := make(map[string]int, len(m))
+	for uuid, uid := range m {
+		next[uuid] = uid
+	}
+	t.uuidMap = next
 	t.authUUID = make(map[int]string, len(m))
 	for uuid, uid := range m {
 		t.authUUID[uid] = uuid
@@ -216,7 +224,21 @@ func (t *ConnTracker) SetUserMap(m map[string]int, billing ...map[int]int) {
 			}
 		}
 	}
+	var revoked []io.Closer
+	for _, conn := range t.connMap {
+		if c, ok := conn.(*trackedConn); ok && (next[c.uuid] != c.userID) {
+			revoked = append(revoked, c)
+		}
+	}
+	for _, c := range t.packetMap {
+		if next[c.uuid] != c.userID {
+			revoked = append(revoked, c)
+		}
+	}
 	t.usersMu.Unlock()
+	for _, conn := range revoked {
+		_ = conn.Close()
+	}
 }
 
 // UpdateGlobalDevices syncs global device state from panel.
@@ -256,7 +278,7 @@ func (t *ConnTracker) RoutedConnection(
 	uuid := metadata.User
 	sourceIP := metadata.Source.Addr.String()
 
-	t.usersMu.RLock()
+	t.usersMu.Lock()
 	uid := t.uuidMap[uuid]
 	// Naive retains its numeric username while limits resolve the original UUID.
 	if uid == 0 {
@@ -267,9 +289,9 @@ func (t *ConnTracker) RoutedConnection(
 	us := t.users[uid]
 	accountID := t.accountIDs[uid]
 	account := t.accounts[accountID]
-	t.usersMu.RUnlock()
 
-	if t.admitAccount(account, accountID, uuid, sourceIP) {
+	if uid == 0 || account == nil || t.admitAccount(account, accountID, uuid, sourceIP) {
+		t.usersMu.Unlock()
 		conn.Close()
 		return conn
 	}
@@ -288,12 +310,13 @@ func (t *ConnTracker) RoutedConnection(
 		us:         us,
 		account:    account,
 		userID:     uid,
+		uuid:       uuid,
+		accountID:  accountID,
 		connID:     connID,
 		sourceIP:   sourceIP,
 		limiter:    lim,
 		ctx:        ctx,
 	}
-	t.usersMu.Lock()
 	t.connMap[connID] = tracked
 	if size := len(t.connMap); size > t.connPeak {
 		t.connPeak = size
@@ -302,10 +325,7 @@ func (t *ConnTracker) RoutedConnection(
 	return tracked
 }
 
-// RoutedPacketConnection wraps UDP with per-user counting (UDP not in connMap).
-// Note: UDP connections are NOT stored in connMap because connMap is typed as
-// map[string]net.Conn, but PacketConn is a different interface. Force-close
-// for UDP connections is handled directly via trackedPacketConn.Close().
+// RoutedPacketConnection shares the admission barrier and close index with TCP.
 func (t *ConnTracker) RoutedPacketConnection(
 	ctx context.Context, conn N.PacketConn,
 	metadata adapter.InboundContext,
@@ -314,7 +334,7 @@ func (t *ConnTracker) RoutedPacketConnection(
 	uuid := metadata.User
 	sourceIP := metadata.Source.Addr.String()
 
-	t.usersMu.RLock()
+	t.usersMu.Lock()
 	uid := t.uuidMap[uuid]
 	// Naive retains its numeric username while limits resolve the original UUID.
 	if uid == 0 {
@@ -325,9 +345,9 @@ func (t *ConnTracker) RoutedPacketConnection(
 	us := t.users[uid]
 	accountID := t.accountIDs[uid]
 	account := t.accounts[accountID]
-	t.usersMu.RUnlock()
 
-	if t.admitAccount(account, accountID, uuid, sourceIP) {
+	if uid == 0 || account == nil || t.admitAccount(account, accountID, uuid, sourceIP) {
+		t.usersMu.Unlock()
 		conn.Close()
 		return conn
 	}
@@ -339,18 +359,23 @@ func (t *ConnTracker) RoutedPacketConnection(
 		lim = (*slf)(uuid)
 	}
 
-	return &trackedPacketConn{
+	tracked := &trackedPacketConn{
 		PacketConn: conn,
 		accessFlow: t.access.NewFlow(uid, access.Target{Network: "udp"}),
 		tracker:    t,
 		us:         us,
 		account:    account,
 		userID:     uid,
+		uuid:       uuid,
+		accountID:  accountID,
 		connID:     connID,
 		sourceIP:   sourceIP,
 		limiter:    lim,
 		ctx:        ctx,
 	}
+	t.packetMap[connID] = tracked
+	t.usersMu.Unlock()
+	return tracked
 }
 
 // admitAccount serializes the check and registration across all aliases.
@@ -509,7 +534,12 @@ func (t *ConnTracker) GetUserTraffic() (traffic map[int][2]int64, aliveIPs map[i
 func (t *ConnTracker) CloseByID(id string) bool {
 	t.usersMu.RLock()
 	conn, ok := t.connMap[id]
+	packet := t.packetMap[id]
 	t.usersMu.RUnlock()
+	if packet != nil {
+		_ = packet.Close()
+		return true
+	}
 	if !ok {
 		return false
 	}
@@ -522,14 +552,30 @@ func (t *ConnTracker) CloseByID(id string) bool {
 // CloseByUUID force-closes ALL connections for a given user UUID.
 func (t *ConnTracker) CloseByUUID(uuid string) int {
 	t.usersMu.RLock()
-	uid, ok := t.uuidMap[uuid]
-	accountID := t.accountIDs[uid]
-	var conns []net.Conn
-	if ok {
-		for _, conn := range t.connMap {
-			if c, tracked := conn.(*trackedConn); tracked && (c.userID == uid || (uid == accountID && c.account == t.accounts[accountID])) {
-				conns = append(conns, conn)
-			}
+	var conns []io.Closer
+	accountID := 0
+	if uid := t.uuidMap[uuid]; uid > 0 && uid == t.accountIDs[uid] {
+		accountID = uid
+	}
+	// Identity is stored on each stream, independent of the current auth map.
+	for _, conn := range t.connMap {
+		if c, ok := conn.(*trackedConn); ok && c.uuid == uuid && c.userID == c.accountID {
+			accountID = c.accountID
+		}
+	}
+	for _, c := range t.packetMap {
+		if c.uuid == uuid && c.userID == c.accountID {
+			accountID = c.accountID
+		}
+	}
+	for _, conn := range t.connMap {
+		if c, ok := conn.(*trackedConn); ok && (c.uuid == uuid || (accountID > 0 && c.accountID == accountID)) {
+			conns = append(conns, c)
+		}
+	}
+	for _, c := range t.packetMap {
+		if c.uuid == uuid || (accountID > 0 && c.accountID == accountID) {
+			conns = append(conns, c)
 		}
 	}
 	t.usersMu.RUnlock()
@@ -556,6 +602,7 @@ func (t *ConnTracker) ActiveCount() int {
 func (t *ConnTracker) removeConnRef(connID string) {
 	t.usersMu.Lock()
 	delete(t.connMap, connID)
+	delete(t.packetMap, connID)
 	// Map deletion does not release peak capacity. Rebuild only after a fourfold
 	// drop, keeping small tables to avoid reallocating on every short connection.
 	if t.connPeak >= 256 && len(t.connMap) < t.connPeak/4 {
@@ -651,6 +698,8 @@ type trackedConn struct {
 	account    *userStats
 	us         *userStats // auth identity byte counters
 	userID     int        // auth ID for connection closure
+	uuid       string
+	accountID  int
 	connID     string
 	sourceIP   string
 	limiter    *rate.Limiter
@@ -794,6 +843,8 @@ type trackedPacketConn struct {
 	account    *userStats
 	us         *userStats
 	userID     int
+	uuid       string
+	accountID  int
 	connID     string
 	sourceIP   string
 	limiter    *rate.Limiter

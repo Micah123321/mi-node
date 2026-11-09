@@ -20,6 +20,7 @@ import (
 	"github.com/xtls/xray-core/features/stats"
 	"github.com/xtls/xray-core/infra/conf/serial"
 	xrayProxy "github.com/xtls/xray-core/proxy"
+	hysteriaAccount "github.com/xtls/xray-core/proxy/hysteria/account"
 	"github.com/xtls/xray-core/proxy/shadowsocks"
 	ss2022 "github.com/xtls/xray-core/proxy/shadowsocks_2022"
 	"github.com/xtls/xray-core/proxy/trojan"
@@ -58,6 +59,7 @@ type Xray struct {
 
 	// mu protects instance, limitDispatcher, users, protocol, inboundTag,
 	// lastKernelHash, and cumTraffic. Never held during slow I/O.
+	userMu          sync.Mutex // serializes hot user mutations
 	mu              sync.Mutex
 	instance        *xrayCore.Instance
 	limitDispatcher *LimitDispatcher
@@ -94,7 +96,7 @@ func (x *Xray) Capabilities() kernel.Capabilities {
 		BuiltInTrafficStats:  true,
 		AliveIPTracking:      true,
 		ForceCloseConnection: false,
-		ForceCloseUser:       false,
+		ForceCloseUser:       true,
 	}
 }
 
@@ -192,9 +194,6 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 // instance restart for most transport/TLS settings, it triggers a full restart
 // if any kernel-affecting fields (hash mismatch) have changed.
 func (x *Xray) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
-	x.updateDispatcherLimits(users)
-	x.updateBandwidthLimits(users)
-
 	newHash := kernel.ComputeHash(nodeConfig, users)
 
 	x.mu.Lock()
@@ -202,6 +201,8 @@ func (x *Xray) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ke
 	if same {
 		x.users = users
 		x.mu.Unlock()
+		x.updateDispatcherLimits(users)
+		x.updateBandwidthLimits(users)
 		nlog.Core().Debug("xray: limits updated, kernel configuration unchanged")
 		return nil
 	}
@@ -261,8 +262,13 @@ func (x *Xray) CloseConnection(_ context.Context, _ string) error {
 	return nil
 }
 
-func (x *Xray) CloseUserConnections(_ context.Context, _ string) error {
-	// No-op: handled by RemoveUsers at the xray core level.
+func (x *Xray) CloseUserConnections(_ context.Context, uuid string) error {
+	x.mu.Lock()
+	ld := x.limitDispatcher
+	x.mu.Unlock()
+	if ld != nil {
+		ld.CloseUser(uuid)
+	}
 	return nil
 }
 
@@ -289,7 +295,7 @@ func (x *Xray) ClearGlobalDevices() {}
 // ─── User management (non-disruptive where possible) ────────────────────────
 
 // AddUsers adds new users to the running kernel via xray's UserManager API.
-// For protocols that support UserManager (vmess, vless, trojan, shadowsocks),
+// For protocols that support UserManager (vmess, vless, trojan, shadowsocks, hysteria),
 // this is truly hitless — no restart, no connection disruption.
 // For unsupported protocols (socks, http), falls back to full restart.
 //
@@ -297,226 +303,156 @@ func (x *Xray) ClearGlobalDevices() {}
 // existing users, so this method always merges properties and refreshes the
 // dispatcher limits — even when no brand-new users need to be added.
 func (x *Xray) AddUsers(users []model.UserSpec) (int, error) {
+	x.userMu.Lock()
+	defer x.userMu.Unlock()
 	x.mu.Lock()
-	if x.instance == nil {
-		x.mu.Unlock()
-		return 0, fmt.Errorf("not running")
-	}
-
-	// Preserve counter identities before metadata changes, even before the first poll.
-	_, _ = x.aggregateStats()
-
-	// Merge: overwrite existing users' properties, collect truly new ones.
-	userMap := make(map[int]model.UserSpec, len(x.users))
+	merged := make(map[int]model.UserSpec, len(x.users)+len(users))
 	for _, u := range x.users {
-		userMap[u.ID] = u
+		merged[u.ID] = u
 	}
-	var toAdd []model.UserSpec
+	newIDs := 0
 	for _, u := range users {
-		if _, exists := userMap[u.ID]; !exists {
-			toAdd = append(toAdd, u)
+		if _, ok := merged[u.ID]; !ok {
+			newIDs++
 		}
-		userMap[u.ID] = u // always overwrite properties
+		merged[u.ID] = u
 	}
-	merged := make([]model.UserSpec, 0, len(userMap))
-	for _, u := range userMap {
-		merged = append(merged, u)
-	}
-
-	if err := kernel.ValidateShadowsocks2022Credentials(x.nodeConfig, merged); err != nil {
-		x.mu.Unlock()
-		return 0, err
-	}
-
-	if len(toAdd) == 0 {
-		// No new kernel users, but properties (limits) may have changed.
-		x.users = merged
-		x.mu.Unlock()
-		x.updateDispatcherLimits(merged)
-		x.updateBandwidthLimits(merged)
-		return 0, nil
-	}
-
-	um, err := x.getUserManager()
-	if err != nil {
-		// Protocol doesn't support UserManager → full restart
-		nc, t := x.nodeConfig, x.tls
-		x.mu.Unlock()
-		nlog.Core().Debug("xray: AddUsers fallback to restart", "reason", err)
-		if err := x.Start(nc, merged, t); err != nil {
-			return 0, err
-		}
-		return len(toAdd), nil
-	}
-
-	proto := x.protocol
-	nc := x.nodeConfig
 	x.mu.Unlock()
-
-	ctx := context.Background()
-	added := 0
-	for _, u := range toAdd {
-		mu, err := toMemoryUser(proto, nc, u)
-		if err != nil {
-			nlog.Core().Warn("xray: skip user, cannot build account", "user", u.ID, "error", err)
-			continue
-		}
-		if err := um.AddUser(ctx, mu); err != nil {
-			nlog.Core().Warn("xray: AddUser failed", "user", u.ID, "error", err)
-			continue
-		}
-		added++
+	desired := make([]model.UserSpec, 0, len(merged))
+	for _, u := range merged {
+		desired = append(desired, u)
 	}
-
-	// Update bookkeeping with full merged list (new users + updated properties).
-	x.mu.Lock()
-	x.users = merged
-	x.mu.Unlock()
-	x.updateDispatcherLimits(merged)
-	x.updateBandwidthLimits(merged)
-
-	nlog.Core().Info("xray: users added via UserManager", "added", added, "total", len(merged))
-	return added, nil
+	added, _, err := x.updateUsers(desired)
+	if err == nil {
+		added = newIDs
+	}
+	return added, err
 }
 
-// RemoveUsers removes users from the running kernel via xray's UserManager API.
-// Truly hitless for supported protocols — remaining connections unaffected.
 func (x *Xray) RemoveUsers(users []model.UserSpec) (int, error) {
-	x.mu.Lock()
-	if x.instance == nil {
-		x.mu.Unlock()
-		return 0, fmt.Errorf("not running")
-	}
-	_, _ = x.aggregateStats()
-	removeSet := make(map[int]struct{}, len(users))
+	x.userMu.Lock()
+	defer x.userMu.Unlock()
+	remove := make(map[int]bool, len(users))
 	for _, u := range users {
-		removeSet[u.ID] = struct{}{}
+		remove[u.ID] = true
 	}
-	var kept []model.UserSpec
-	removed := 0
+	x.mu.Lock()
+	kept := make([]model.UserSpec, 0, len(x.users))
 	for _, u := range x.users {
-		if _, rm := removeSet[u.ID]; rm {
-			removed++
-		} else {
+		if !remove[u.ID] {
 			kept = append(kept, u)
 		}
 	}
-	if removed == 0 {
-		x.mu.Unlock()
-		return 0, nil
-	}
-
-	if len(kept) == 0 {
-		x.mu.Unlock()
-		x.Stop()
-		return removed, nil
-	}
-
-	um, err := x.getUserManager()
-	if err != nil {
-		nc, t := x.nodeConfig, x.tls
-		x.mu.Unlock()
-		nlog.Core().Debug("xray: RemoveUsers fallback to restart", "reason", err)
-		if err := x.Start(nc, kept, t); err != nil {
-			return 0, err
-		}
-		return removed, nil
-	}
 	x.mu.Unlock()
-
-	ctx := context.Background()
-	actualRemoved := 0
-	for _, u := range users {
-		email := userEmail(u.ID)
-		if err := um.RemoveUser(ctx, email); err != nil {
-			nlog.Core().Debug("xray: RemoveUser skipped", "user", u.ID, "error", err)
-			continue
-		}
-		actualRemoved++
-	}
-
-	x.mu.Lock()
-	x.users = kept
-	x.mu.Unlock()
-	x.updateDispatcherLimits(kept)
-	x.updateBandwidthLimits(kept)
-
-	nlog.Core().Info("xray: users removed via UserManager", "removed", actualRemoved, "total", len(kept))
-	return actualRemoved, nil
+	_, removed, err := x.updateUsers(kept)
+	return removed, err
 }
 
-// UpdateUsers replaces the entire user set. If only speed/device limits
-// changed, updates the dispatcher without restarting. Otherwise uses
-// UserManager for hitless add/remove where supported.
+// UpdateUsers retains the actual auth-store state after every successful change.
+// A failure returns before publishing desired limits, so revoked identities stay
+// blocked until a later successful reconciliation explicitly restores them.
 func (x *Xray) UpdateUsers(users []model.UserSpec) (added, removed int, err error) {
+	x.userMu.Lock()
+	defer x.userMu.Unlock()
+	return x.updateUsers(users)
+}
+
+func (x *Xray) updateUsers(users []model.UserSpec) (added, removed int, err error) {
 	x.mu.Lock()
 	if x.instance == nil {
 		x.mu.Unlock()
 		return 0, 0, fmt.Errorf("not running")
 	}
 	_, _ = x.aggregateStats()
-	toAdd, toRemove := kernel.UserDiff(x.users, users)
-	added, removed = len(toAdd), len(toRemove)
-
-	if err = kernel.ValidateShadowsocks2022Credentials(x.nodeConfig, users); err != nil {
+	if err := kernel.ValidateShadowsocks2022Credentials(x.nodeConfig, users); err != nil {
 		x.mu.Unlock()
 		return 0, 0, err
 	}
-
-	if added == 0 && removed == 0 {
-		// Only limits changed — update dispatcher without restart.
-		x.users = users
+	toAdd, toRemove := kernel.UserDiff(x.users, users)
+	removedIDs := len(toRemove)
+	// UserDiff reports replacements as additions; remove the old credential first.
+	for _, next := range toAdd {
+		for _, old := range x.users {
+			if next.ID == old.ID && next.UUID != old.UUID {
+				toRemove = append(toRemove, old)
+			}
+		}
+	}
+	ld, nc, tls, proto := x.limitDispatcher, x.nodeConfig, x.tls, x.protocol
+	um, umErr := x.getUserManager()
+	x.mu.Unlock()
+	if ld != nil {
+		ld.RevokeUsers(toRemove)
+	}
+	if len(users) == 0 && len(toRemove) > 0 {
+		x.Stop()
+		x.mu.Lock()
+		x.users = nil
+		x.mu.Unlock()
+		return 0, len(toRemove), nil
+	}
+	if len(toAdd) == 0 && len(toRemove) == 0 {
+		x.mu.Lock()
+		x.users = append([]model.UserSpec(nil), users...)
 		x.mu.Unlock()
 		x.updateDispatcherLimits(users)
 		x.updateBandwidthLimits(users)
-		nlog.Core().Info("xray: limits updated, kernel unchanged")
 		return 0, 0, nil
 	}
-
-	um, umErr := x.getUserManager()
 	if umErr != nil {
-		// Protocol doesn't support UserManager → full restart
-		nc, t := x.nodeConfig, x.tls
-		x.mu.Unlock()
-		nlog.Core().Debug("xray: UpdateUsers fallback to restart", "reason", umErr)
-		if err = x.Start(nc, users, t); err != nil {
+		if err := x.Start(nc, users, tls); err != nil {
 			return 0, 0, err
 		}
-		return
+		return len(toAdd), removedIDs, nil
 	}
+	added, removed, err = x.updateManagedUsers(um, proto, nc, users, toAdd, toRemove)
+	if err == nil {
+		removed = removedIDs
+	}
+	return
+}
 
-	proto := x.protocol
-	nc := x.nodeConfig
-	x.mu.Unlock()
-
+func (x *Xray) updateManagedUsers(um xrayProxy.UserManager, proto string, nc *model.NodeSpec, users, toAdd, toRemove []model.UserSpec) (added, removed int, err error) {
 	ctx := context.Background()
-
-	// Remove first, then add (order matters for UUID changes on same ID)
-	for _, u := range toRemove {
-		email := userEmail(u.ID)
-		if err := um.RemoveUser(ctx, email); err != nil {
-			nlog.Core().Debug("xray: RemoveUser skipped in UpdateUsers", "user", u.ID, "error", err)
-		}
-	}
-	for _, u := range toAdd {
-		mu, err := toMemoryUser(proto, nc, u)
+	// Validate all new credentials before mutating the auth store.
+	accounts := make([]*protocol.MemoryUser, len(toAdd))
+	for i, u := range toAdd {
+		accounts[i], err = toMemoryUser(proto, nc, u)
 		if err != nil {
-			nlog.Core().Warn("xray: skip user in UpdateUsers", "user", u.ID, "error", err)
-			continue
-		}
-		if err := um.AddUser(ctx, mu); err != nil {
-			nlog.Core().Warn("xray: AddUser failed in UpdateUsers", "user", u.ID, "error", err)
+			return 0, 0, fmt.Errorf("build user %d: %w", u.ID, err)
 		}
 	}
-
+	for _, u := range toRemove {
+		if err := um.RemoveUser(ctx, userEmail(u.ID)); err != nil {
+			return added, removed, fmt.Errorf("remove user %d: %w", u.ID, err)
+		}
+		x.mu.Lock()
+		current := make([]model.UserSpec, 0, len(x.users))
+		for _, old := range x.users {
+			if old.ID != u.ID {
+				current = append(current, old)
+			}
+		}
+		x.users = current
+		x.mu.Unlock()
+		removed++
+	}
+	for i, u := range toAdd {
+		if err := um.AddUser(ctx, accounts[i]); err != nil {
+			return added, removed, fmt.Errorf("add user %d: %w", u.ID, err)
+		}
+		x.mu.Lock()
+		x.users = append(x.users, u)
+		x.mu.Unlock()
+		added++
+	}
 	x.mu.Lock()
-	x.users = users
+	x.users = append([]model.UserSpec(nil), users...)
+	x.lastKernelHash = kernel.ComputeHash(x.nodeConfig, users)
 	x.mu.Unlock()
 	x.updateDispatcherLimits(users)
 	x.updateBandwidthLimits(users)
-
-	nlog.Core().Info("xray: users updated via UserManager", "added", added, "removed", removed, "total", len(users))
-	return
+	return added, removed, nil
 }
 
 var _ kernel.Kernel = (*Xray)(nil)
@@ -558,6 +494,32 @@ func (x *Xray) getUserManager() (xrayProxy.UserManager, error) {
 	return um, nil
 }
 
+// An authentication completed before a UUID rotation must not reuse the new
+// generation merely because xray keeps a stable counter email for the user.
+func credentialMatches(user *protocol.MemoryUser, token string) bool {
+	if user.Account == nil || token == "" {
+		return true
+	}
+	switch account := user.Account.(type) {
+	case *vless.MemoryAccount:
+		id, err := uuid.ParseString(token)
+		return err == nil && account.ID != nil && account.ID.UUID() == id
+	case *vmess.MemoryAccount:
+		id, err := uuid.ParseString(token)
+		return err == nil && account.ID != nil && account.ID.UUID() == id
+	case *trojan.MemoryAccount:
+		return account.Password == token
+	case *shadowsocks.MemoryAccount:
+		return account.Password == token
+	case *ss2022.MemoryAccount:
+		return account.Key == token
+	case *hysteriaAccount.MemoryAccount:
+		return account.Auth == token
+	default:
+		return true
+	}
+}
+
 // toMemoryUser converts a model.UserSpec into an xray protocol.MemoryUser for the
 // given protocol. Each protocol needs a different Account type.
 func toMemoryUser(proto string, nc *model.NodeSpec, u model.UserSpec) (*protocol.MemoryUser, error) {
@@ -588,6 +550,12 @@ func toMemoryUser(proto string, nc *model.NodeSpec, u model.UserSpec) (*protocol
 			account.Flow = nc.Flow
 		}
 		mu.Account = account
+
+	case "hysteria":
+		if nc == nil || nc.Version != 2 {
+			return nil, fmt.Errorf("xray only supports hysteria v2 MemoryUser")
+		}
+		mu.Account = &hysteriaAccount.MemoryAccount{Auth: u.UUID}
 
 	case "trojan":
 		mu.Account = &trojan.MemoryAccount{
@@ -886,6 +854,7 @@ func (x *Xray) updateDispatcherLimits(users []model.UserSpec) {
 func configureDispatcherLimits(ld *LimitDispatcher, users []model.UserSpec) {
 	emailToUID := make(map[string]int, len(users)*2)
 	billing := make(map[string]int, len(users)*2)
+	tokens := make(map[string]string, len(users)*2)
 	accounts := model.AccountLimits(users)
 	deviceLimits := make(map[string]int)
 
@@ -893,6 +862,7 @@ func configureDispatcherLimits(ld *LimitDispatcher, users []model.UserSpec) {
 		email := userEmail(u.ID)
 		emailToUID[email] = u.ID
 		emailToUID[u.UUID] = u.ID
+		tokens[email], tokens[u.UUID] = u.UUID, u.UUID
 		billing[email] = u.AccountID()
 		billing[u.UUID] = u.AccountID()
 		if limit := accounts[u.AccountID()].DeviceLimit; limit > 0 {
@@ -901,7 +871,7 @@ func configureDispatcherLimits(ld *LimitDispatcher, users []model.UserSpec) {
 		}
 	}
 
-	ld.UpdateLimits(emailToUID, deviceLimits, nil, billing)
+	ld.updateLimits(emailToUID, deviceLimits, tokens, billing)
 }
 
 // xrayCreationMu serialises xrayCore.New() + globalLimitDispatcher capture

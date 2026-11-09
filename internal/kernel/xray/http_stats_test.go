@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/micah123321/mi-node/internal/model"
+	xraystats "github.com/xtls/xray-core/features/stats"
 )
 
 func TestHTTPStatsCounterIdentitiesPreserveCumulativeTraffic(t *testing.T) {
@@ -73,13 +74,24 @@ func TestHTTPStatsRetainsIdentityBeforeAddUsersMetadataChange(t *testing.T) {
 	x, mgr := newStatsBackedXray(t, users, nil)
 	x.protocol = "http"
 	x.nodeConfig = &model.NodeSpec{Protocol: "http"}
+	t.Cleanup(x.Stop)
+	oldInstance := x.instance
 	up := mustRegisterCounter(t, mgr, "user>>>http-old>>>traffic>>>uplink")
 	up.Add(37)
 	if added, err := x.AddUsers([]model.UserSpec{{ID: 1, UUID: "http-new"}}); err != nil || added != 0 {
-		t.Fatalf("metadata update: %d %v", added, err)
+		t.Fatalf("credential update: %d %v", added, err)
 	}
-	up.Add(17)
+	if x.instance == oldInstance {
+		t.Fatal("HTTP credential update did not replace the instance")
+	}
 	traffic, _, _, err := x.GetUserTraffic(context.Background())
+	if err != nil || traffic[1] != [2]int64{37, 0} {
+		t.Fatalf("old instance traffic lost: %v %v", traffic, err)
+	}
+	newManager := x.instance.GetFeature(xraystats.ManagerType()).(xraystats.Manager)
+	rotated := mustRegisterCounter(t, newManager, "user>>>http-new>>>traffic>>>uplink")
+	rotated.Add(17)
+	traffic, _, _, err = x.GetUserTraffic(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}

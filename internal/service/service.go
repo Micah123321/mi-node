@@ -42,6 +42,8 @@ import (
 // ShutdownReportTimeout includes the in-flight report, kernel drain and final send.
 const ShutdownReportTimeout = 90 * time.Second
 
+const authoritativeUserInterval = 5 * time.Minute
+
 type Service struct {
 	cfg          *config.Config
 	source       controlplane.Source
@@ -69,6 +71,8 @@ type Service struct {
 	pushInterval int // seconds
 	pullInterval int // seconds
 
+	userApplyPending   bool
+	stateRevision      uint64     // invalidates polls even when a WS event repeats the same values
 	lastUserHash       string     // hash of user list for change detection
 	lastConfigHash     string     // hash of protocol settings for change detection
 	configApplyPending bool       // retry a config that has not reached the kernel
@@ -120,15 +124,16 @@ type Service struct {
 
 // pullResult carries the outcome of an async pullViaAPI back to the main goroutine.
 type pullResult struct {
-	config         *model.NodeSpec
-	users          []model.UserSpec
-	configHash     string
-	userHash       string
-	baseConfig     *model.NodeSpec
-	baseUserHash   string
-	stateCaptured  bool
-	resyncRevision uint64
-	err            error
+	config            *model.NodeSpec
+	users             []model.UserSpec
+	configHash        string
+	userHash          string
+	baseConfig        *model.NodeSpec
+	baseUserHash      string
+	baseStateRevision uint64
+	stateCaptured     bool
+	resyncRevision    uint64
+	err               error
 }
 
 // apiBackoff implements simple exponential backoff for API failures.
@@ -292,6 +297,7 @@ func (s *Service) Run(ctx context.Context) (runErr error) {
 	pullInterval := positiveSecondsOrDefault(s.pullInterval, 60)
 	reportTicker := time.NewTicker(pushInterval)
 	pullTicker := time.NewTicker(pullInterval)
+	userResyncTicker := time.NewTicker(authoritativeUserInterval)
 	deviceReportTicker := time.NewTicker(positiveSecondsOrDefault(s.cfg.Node.DeviceReportInterval, 30))
 	gfwCheckTicker := time.NewTicker(positiveSecondsOrDefault(s.cfg.Node.GFWCheckInterval, 60))
 
@@ -303,6 +309,7 @@ func (s *Service) Run(ctx context.Context) (runErr error) {
 	defer trackTicker.Stop()
 	defer reportTicker.Stop()
 	defer pullTicker.Stop()
+	defer userResyncTicker.Stop()
 	defer deviceReportTicker.Stop()
 	defer gfwCheckTicker.Stop()
 	defer wsDiscoveryTicker.Stop()
@@ -333,13 +340,16 @@ func (s *Service) Run(ctx context.Context) (runErr error) {
 		case <-gfwCheckTicker.C:
 			s.pullGFWCheckTask(ctx)
 
+		case <-userResyncTicker.C:
+			s.reconcileUsers(ctx)
+
 		case <-pullTicker.C:
 			// Push normally replaces polling, but a stale response requires reconciliation.
-			if s.wsClient != nil && s.wsClient.IsConnected() && !s.wsResyncPending.Load() && !s.configApplyPending {
+			if s.wsClient != nil && s.wsClient.IsConnected() && !s.wsResyncPending.Load() && !s.configApplyPending && !s.userApplyPending {
 				s.checkNodeAsync(ctx)
 				continue
 			}
-			if s.configApplyPending {
+			if s.configApplyPending || s.userApplyPending || s.wsResyncPending.Load() {
 				if source, ok := s.source.(interface{ RequestResync() }); ok {
 					source.RequestResync()
 				}
@@ -716,6 +726,12 @@ func (s *Service) drainMachineMailbox(ctx context.Context) {
 	}
 }
 
+func (s *Service) reconcileUsers(ctx context.Context) {
+	if s.source.SupportsPolling() {
+		s.requestWSResync(ctx, "periodic_authoritative_users")
+	}
+}
+
 func (s *Service) requestWSResync(ctx context.Context, reason string) {
 	s.wsResyncRevision++
 	s.wsResyncPending.Store(true)
@@ -839,6 +855,7 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 		if event.Config == nil {
 			return
 		}
+		s.stateRevision++
 		if s.applyConfigUpdate(ctx, event.Config, computeConfigHash(event.Config)) {
 			s.applyChanges(ctx, true, false)
 		}
@@ -847,8 +864,9 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 		if event.Users == nil {
 			return
 		}
+		s.stateRevision++
 		newHash := computeUserHash(event.Users)
-		if newHash == s.lastUserHash {
+		if newHash == s.lastUserHash && !s.userApplyPending && (s.kernel.IsRunning() || len(event.Users) == 0 || s.runBlocked()) {
 			return
 		}
 		if s.nodeLog != nil {
@@ -863,6 +881,7 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 		if s.nodeLog != nil {
 			s.nodeLog.Info(fmt.Sprintf("users delta: %s, %d users", event.DeltaAction, len(event.DeltaUsers)))
 		}
+		s.stateRevision++
 		s.applyUserDelta(ctx, event.DeltaAction, event.DeltaUsers)
 
 	case controlplane.EventSyncDevices:
@@ -966,6 +985,7 @@ func (s *Service) pullViaAPIAsync(ctx context.Context) {
 	baseConfig := s.lastConfig
 	baseUserHash := s.lastUserHash
 	resyncRevision := s.wsResyncRevision
+	baseStateRevision := s.stateRevision
 
 	go func() {
 		var snapshot controlplane.Snapshot
@@ -990,7 +1010,7 @@ func (s *Service) pullViaAPIAsync(ctx context.Context) {
 		}
 		s.pullBackoff.onSuccess()
 
-		result := pullResult{baseConfig: baseConfig, baseUserHash: baseUserHash, stateCaptured: true, resyncRevision: resyncRevision}
+		result := pullResult{baseConfig: baseConfig, baseUserHash: baseUserHash, stateCaptured: true, resyncRevision: resyncRevision, baseStateRevision: baseStateRevision}
 		if snapshot.Config != nil {
 			result.config = snapshot.Config
 			result.configHash = computeConfigHash(snapshot.Config)
@@ -1015,7 +1035,7 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 		s.wsResyncPending.Store(false)
 	}
 	if result.stateCaptured {
-		stale := result.resyncRevision != s.wsResyncRevision
+		stale := result.resyncRevision != s.wsResyncRevision || result.baseStateRevision != s.stateRevision
 		if stale {
 			// A reconnect/drop request made during this poll requires a later snapshot.
 			result.config, result.users = nil, nil
@@ -1043,7 +1063,7 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 	}
 
 	if result.users != nil {
-		usersChanged := result.userHash != s.lastUserHash
+		usersChanged := result.userHash != s.lastUserHash || s.userApplyPending || (!s.kernel.IsRunning() && len(result.users) > 0 && !s.runBlocked())
 
 		if usersChanged && !configChanged {
 			s.applyUserUpdate(ctx, result.users, result.userHash)
@@ -1054,6 +1074,8 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 
 	if configChanged {
 		s.applyChanges(ctx, true, false)
+	} else if result.users == nil && s.userApplyPending && !s.wsResyncPending.Load() {
+		s.applyUserUpdate(ctx, s.lastUsers, s.lastUserHash)
 	}
 }
 
@@ -1122,6 +1144,13 @@ func (s *Service) prepareUserState(users []model.UserSpec) (prevUsers []model.Us
 }
 
 func (s *Service) restoreUserState(users []model.UserSpec, hash string) {
+	// A rollback must never restore an identity removed by an authoritative update.
+	if userSetRevokes(users, s.lastUsers) {
+		s.markUserApplyPending()
+		s.kernel.Stop()
+		s.appliedState.Users = nil
+		return
+	}
 	if users == nil {
 		users = []model.UserSpec{}
 	}
@@ -1131,6 +1160,41 @@ func (s *Service) restoreUserState(users []model.UserSpec, hash string) {
 	s.lastUsers = append([]model.UserSpec(nil), users...)
 	s.metricsMu.Unlock()
 	s.lastUserHash = hash
+	// Hot updates can partially change the auth store before returning an error.
+	// Restore the kernel too, then fetch an unconditional authoritative snapshot.
+	s.markUserApplyPending()
+	if s.runBlocked() {
+		return
+	}
+	if s.kernel.IsRunning() {
+		if _, _, err := s.kernel.UpdateUsers(users); err != nil {
+			nlog.Core().Error("restore kernel users failed; scheduling reconciliation", "error", err)
+		}
+	} else {
+		s.ensureRunning()
+	}
+}
+
+func userSetRevokes(previous, desired []model.UserSpec) bool {
+	next := make(map[int]string, len(desired))
+	for _, user := range desired {
+		next[user.ID] = user.UUID
+	}
+	for _, user := range previous {
+		if uuid, exists := next[user.ID]; !exists || uuid != user.UUID {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) markUserApplyPending() {
+	s.userApplyPending = true
+	s.wsResyncRevision++
+	s.wsResyncPending.Store(true)
+	if source, ok := s.source.(interface{ RequestResync() }); ok {
+		source.RequestResync()
+	}
 }
 
 // startKernel starts (or restarts) the kernel with the given config/users and
@@ -1154,6 +1218,7 @@ func (s *Service) startKernel(nc *model.NodeSpec, users []model.UserSpec) bool {
 	s.appliedState.Config = nc
 	s.appliedState.Users = users
 	s.configApplyPending = false
+	s.userApplyPending = false
 
 	slog.Info("kernel started successfully",
 		"node_id", s.cfg.Panel.NodeID,
@@ -1203,7 +1268,10 @@ func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, n
 		if newHash != "" {
 			s.lastUserHash = newHash
 		}
-		s.ensureRunning()
+		s.userApplyPending = len(users) > 0 && !s.ensureRunning()
+		if len(users) == 0 {
+			s.appliedState.Users = nil
+		}
 		return
 	}
 
@@ -1216,6 +1284,8 @@ func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, n
 		}
 		return
 	}
+	s.userApplyPending = false
+	s.appliedState.Users = append([]model.UserSpec(nil), users...)
 	if newHash != "" {
 		s.lastUserHash = newHash
 	}
@@ -1249,8 +1319,8 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 		for _, delta := range deltaUsers {
 			for _, old := range s.lastUsers {
 				if old.ID == delta.ID && old.UUID != delta.UUID {
-					s.kernel.RemoveUsers([]model.UserSpec{old})
-					break
+					s.applyUserUpdate(ctx, merged, computeUserHash(merged))
+					return
 				}
 			}
 		}
@@ -1265,6 +1335,8 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 				return
 			}
 		}
+		s.userApplyPending = false
+		s.appliedState.Users = append([]model.UserSpec(nil), merged...)
 		if s.nodeLog != nil && added > 0 {
 			s.nodeLog.Info(fmt.Sprintf("users added: +%d", added))
 		}
@@ -1297,6 +1369,8 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 				return
 			}
 		}
+		s.userApplyPending = false
+		s.appliedState.Users = append([]model.UserSpec(nil), filtered...)
 		if s.nodeLog != nil && removed > 0 {
 			s.nodeLog.Info(fmt.Sprintf("users removed: -%d", removed))
 		}
@@ -1370,6 +1444,13 @@ func subtractUsers(base, delta []model.UserSpec) []model.UserSpec {
 // applyChanges applies config changes to the kernel. User-only changes are
 // handled by applyUserUpdate/applyUserDelta directly via the atomic user API.
 func (s *Service) applyChanges(ctx context.Context, configChanged, usersChanged bool) {
+	if len(s.lastUsers) == 0 {
+		s.kernel.Stop()
+		s.appliedState.Users = nil
+		s.configApplyPending = false
+		s.userApplyPending = false
+		return
+	}
 	if s.runBlocked() {
 		if s.kernel.IsRunning() {
 			s.kernel.Stop()
@@ -1380,15 +1461,24 @@ func (s *Service) applyChanges(ctx context.Context, configChanged, usersChanged 
 		return
 	}
 
-	if s.lastConfig == nil || len(s.lastUsers) == 0 {
-		if len(s.lastUsers) == 0 {
-			s.kernel.Stop()
-			s.appliedState.Users = nil
-		}
+	if s.lastConfig == nil {
 		return
 	}
 
 	s.configApplyPending = true
+	// Revoke on the running configuration first: failed listener replacement
+	// may roll back configuration, but must not roll back withdrawn credentials.
+	if s.kernel.IsRunning() && userSetRevokes(s.appliedState.Users, s.lastUsers) {
+		if _, _, err := s.kernel.UpdateUsers(s.lastUsers); err != nil {
+			nlog.Core().Error("revoke users before config reload failed", "error", err)
+			s.markUserApplyPending()
+			s.kernel.Stop()
+			s.appliedState.Users = nil
+		} else {
+			s.appliedState.Users = append([]model.UserSpec(nil), s.lastUsers...)
+			s.userApplyPending = false
+		}
+	}
 
 	// If config changed, delegate to kernel.Reload. The kernel implementation
 	// decides whether to hot-swap users, reconstruct inbounds, or restart itself.
@@ -1407,6 +1497,7 @@ func (s *Service) applyChanges(ctx context.Context, configChanged, usersChanged 
 			s.appliedState.Config = s.lastConfig
 			s.appliedState.Users = s.lastUsers
 			s.configApplyPending = false
+			s.userApplyPending = false
 			s.logShadowsocksEgressStatus("reload")
 			s.triggerShadowsocksEgressProbe("reload")
 		}
