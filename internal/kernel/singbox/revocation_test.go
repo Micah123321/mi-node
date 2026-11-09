@@ -2,17 +2,31 @@ package singbox
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/micah123321/mi-node/internal/cert"
 	"github.com/micah123321/mi-node/internal/config"
 	"github.com/micah123321/mi-node/internal/kernel"
 	"github.com/micah123321/mi-node/internal/model"
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/include"
+	singLog "github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 	sbufio "github.com/sagernet/sing/common/bufio"
+	singJSON "github.com/sagernet/sing/common/json"
+	singM "github.com/sagernet/sing/common/metadata"
+	"github.com/sagernet/sing/service"
 	"golang.org/x/net/proxy"
 )
 
@@ -178,6 +192,203 @@ func TestRevocationSingBoxNativeAuthentication(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer other.Close()
+}
+
+// Dial through the real protocol and exchange bytes: several protocols defer
+// authentication until the first read/write, so DialContext alone proves nothing.
+func revocationNativeDial(s *SingBox, user model.UserSpec, destination net.Addr) (net.Conn, func(), error) {
+	protocol := s.nodeConfig.Protocol
+	cfg := M{"type": protocol, "server": "127.0.0.1", "server_port": s.nodeConfig.ServerPort}
+	switch protocol {
+	case "socks", "http":
+		cfg["username"], cfg["password"] = user.UUID, user.UUID
+	case "vmess":
+		cfg["uuid"], cfg["security"] = user.UUID, "auto"
+	case "vless":
+		cfg["uuid"] = user.UUID
+	case "shadowsocks":
+		cfg["method"], cfg["password"] = s.nodeConfig.Cipher, user.UUID
+	case "trojan", "anytls":
+		cfg["password"] = user.UUID
+		cfg["tls"] = M{"enabled": true, "server_name": s.nodeConfig.ServerName, "certificate": []string{string(s.tls.CertPEM)}}
+	}
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	opts, err := singJSON.UnmarshalExtendedContext[option.Outbound](s.ctx, data)
+	if err != nil {
+		return nil, nil, err
+	}
+	client, err := include.OutboundRegistry().CreateOutbound(s.ctx, service.FromContext[adapter.Router](s.ctx),
+		singLog.NewNOPFactory().NewLogger("revocation-test"), "revocation-test", opts.Type, opts.Options)
+	if err != nil {
+		return nil, nil, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	conn, err := client.DialContext(ctx, "tcp", singM.SocksaddrFromNet(destination))
+	if err != nil {
+		_ = common.Close(client)
+		return nil, nil, err
+	}
+	closeClient := func() { _ = conn.Close(); _ = common.Close(client) }
+	if err := revocationNativeEcho(conn); err != nil {
+		closeClient()
+		return nil, nil, err
+	}
+	return conn, closeClient, nil
+}
+
+func revocationNativeEcho(conn net.Conn) error {
+	if err := conn.SetDeadline(time.Now().Add(time.Second)); err != nil {
+		return err
+	}
+	if _, err := conn.Write([]byte("ping")); err != nil {
+		return err
+	}
+	var reply [4]byte
+	if _, err := io.ReadFull(conn, reply[:]); err != nil {
+		return err
+	}
+	if string(reply[:]) != "ping" {
+		return fmt.Errorf("unexpected echo %q", reply)
+	}
+	return nil
+}
+
+// Check rejection at the wire boundary. The upstream AnyTLS outbound races
+// Stream.Write against session teardown when authentication fails.
+func revocationAnyTLSRejected(s *SingBox, user model.UserSpec) error {
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(s.tls.CertPEM) {
+		return fmt.Errorf("invalid test certificate")
+	}
+	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: time.Second}, "tcp",
+		net.JoinHostPort("127.0.0.1", fmt.Sprint(s.nodeConfig.ServerPort)),
+		&tls.Config{RootCAs: roots, ServerName: s.nodeConfig.ServerName})
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(time.Second))
+	digest := sha256.Sum256([]byte(user.UUID))
+	request := append(digest[:], 0, 0) // password digest followed by zero padding length
+	if _, err := conn.Write(request); err != nil {
+		return err
+	}
+	var reply [1]byte
+	if _, err := conn.Read(reply[:]); err == nil {
+		return fmt.Errorf("revoked AnyTLS credential received a session response")
+	} else if e, ok := err.(net.Error); ok && e.Timeout() {
+		return fmt.Errorf("revoked AnyTLS credential remained connected: %w", err)
+	}
+	return nil
+}
+
+func TestRevocationSingBoxConcurrentNativeUsers(t *testing.T) {
+	certManager := cert.NewManager(config.CertConfig{CertMode: "self", CertDir: t.TempDir(), Domain: "node.example.invalid"})
+	if err := certManager.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer certManager.Stop()
+	for _, protocol := range []string{"socks", "http", "vmess", "vless", "trojan", "shadowsocks", "anytls"} {
+		t.Run(protocol, func(t *testing.T) {
+			disabled := false
+			s := New(config.KernelConfig{Type: "singbox", ConfigDir: t.TempDir(), LogLevel: "error",
+				Egress:      config.EgressConfig{EnableDefaultRules: &disabled, PreferIPv4: &disabled},
+				CustomRoute: []map[string]any{{"ip_cidr": []string{"127.0.0.1/32"}, "outbound": "direct"}}})
+			node := trafficTestNode(t)
+			if protocol == "shadowsocks" {
+				// TCP port allocation alone does not exclude Windows UDP reservations.
+				for attempt := 0; ; attempt++ {
+					packet, err := net.ListenPacket("udp", fmt.Sprintf(":%d", node.ServerPort))
+					if err == nil {
+						_ = packet.Close()
+						break
+					}
+					if attempt == 20 {
+						t.Fatal(err)
+					}
+					node = trafficTestNode(t)
+				}
+			}
+			node.Protocol, node.ServerName, node.Cipher = protocol, "node.example.invalid", "aes-128-gcm"
+			if protocol == "trojan" || protocol == "anytls" {
+				node.TLS = 1
+			}
+			users := []model.UserSpec{{ID: 1, UUID: "11111111-1111-4111-8111-111111111111"}, {ID: 2, UUID: "22222222-2222-4222-8222-222222222222"}}
+			if err := s.Start(node, users, certManager.TLSCert()); err != nil {
+				t.Fatal(err)
+			}
+			defer s.Stop()
+			echo := mieruEchoServer(t)
+			revoked, closeRevoked, err := revocationNativeDial(s, users[0], echo)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer closeRevoked()
+			kept, closeKept, err := revocationNativeDial(s, users[1], echo)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer closeKept()
+			var wg sync.WaitGroup
+			start := make(chan struct{})
+			for range 4 {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					<-start
+					for range 8 {
+						// A listener replacement may briefly reject a new TCP dial.
+						if _, closeConn, err := revocationNativeDial(s, users[1], echo); err == nil {
+							closeConn()
+						}
+					}
+				}()
+			}
+			close(start)
+			defer wg.Wait()
+			for range 4 {
+				if _, err := s.RemoveUsers(users[:1]); err != nil {
+					t.Fatal(err)
+				}
+				if err := revocationNativeEcho(kept); err != nil {
+					t.Fatalf("unrelated user's existing stream was interrupted: %v", err)
+				}
+				if _, err := s.AddUsers(users[:1]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			wg.Wait()
+			if _, _, err := s.UpdateUsers(users[1:]); err != nil {
+				t.Fatal(err)
+			}
+			revoked.SetReadDeadline(time.Now().Add(time.Second))
+			if _, err := revoked.Read(make([]byte, 1)); err == nil {
+				t.Fatal("revoked native stream remained open")
+			} else if e, ok := err.(net.Error); ok && e.Timeout() {
+				t.Fatal("revoked native stream was not disconnected")
+			}
+			if protocol == "anytls" {
+				if err := revocationAnyTLSRejected(s, users[0]); err != nil {
+					t.Fatal(err)
+				}
+			} else if _, closeConn, err := revocationNativeDial(s, users[0], echo); err == nil {
+				closeConn()
+				t.Fatal("revoked credential still authenticated")
+			}
+			if err := revocationNativeEcho(kept); err != nil {
+				t.Fatalf("unrelated user lost its old authentication snapshot: %v", err)
+			}
+			_, closeConn, err := revocationNativeDial(s, users[1], echo)
+			if err != nil {
+				t.Fatalf("retained credential failed: %v", err)
+			}
+			closeConn()
+		})
+	}
 }
 
 func TestRevocationSingBoxAdmissionBarrier(t *testing.T) {
