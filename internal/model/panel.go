@@ -49,16 +49,17 @@ func NodeSpecFromPanel(nc *panel.NodeConfig) *NodeSpec {
 	var trafficLimit *TrafficLimitSpec
 	if nc.TrafficLimit != nil {
 		trafficLimit = &TrafficLimitSpec{
-			Enabled:     nc.TrafficLimit.Enabled,
-			Limit:       nc.TrafficLimit.Limit,
-			ResetDay:    nc.TrafficLimit.ResetDay,
-			ResetTime:   nc.TrafficLimit.ResetTime,
-			Timezone:    nc.TrafficLimit.Timezone,
-			CurrentUsed: nc.TrafficLimit.CurrentUsed,
-			LastResetAt: nc.TrafficLimit.LastResetAt,
-			NextResetAt: nc.TrafficLimit.NextResetAt,
-			SuspendedAt: nc.TrafficLimit.SuspendedAt,
-			Status:      nc.TrafficLimit.Status,
+			AccountingMode: nc.TrafficLimit.AccountingMode,
+			Enabled:        nc.TrafficLimit.Enabled,
+			Limit:          nc.TrafficLimit.Limit,
+			ResetDay:       nc.TrafficLimit.ResetDay,
+			ResetTime:      nc.TrafficLimit.ResetTime,
+			Timezone:       nc.TrafficLimit.Timezone,
+			CurrentUsed:    nc.TrafficLimit.CurrentUsed,
+			LastResetAt:    nc.TrafficLimit.LastResetAt,
+			NextResetAt:    nc.TrafficLimit.NextResetAt,
+			SuspendedAt:    nc.TrafficLimit.SuspendedAt,
+			Status:         nc.TrafficLimit.Status,
 		}
 	}
 
@@ -206,16 +207,17 @@ func (n *NodeSpec) ToPanel() *panel.NodeConfig {
 	var trafficLimit *panel.TrafficLimitConfig
 	if n.TrafficLimit != nil {
 		trafficLimit = &panel.TrafficLimitConfig{
-			Enabled:     n.TrafficLimit.Enabled,
-			Limit:       n.TrafficLimit.Limit,
-			ResetDay:    n.TrafficLimit.ResetDay,
-			ResetTime:   n.TrafficLimit.ResetTime,
-			Timezone:    n.TrafficLimit.Timezone,
-			CurrentUsed: n.TrafficLimit.CurrentUsed,
-			LastResetAt: n.TrafficLimit.LastResetAt,
-			NextResetAt: n.TrafficLimit.NextResetAt,
-			SuspendedAt: n.TrafficLimit.SuspendedAt,
-			Status:      n.TrafficLimit.Status,
+			AccountingMode: n.TrafficLimit.AccountingMode,
+			Enabled:        n.TrafficLimit.Enabled,
+			Limit:          n.TrafficLimit.Limit,
+			ResetDay:       n.TrafficLimit.ResetDay,
+			ResetTime:      n.TrafficLimit.ResetTime,
+			Timezone:       n.TrafficLimit.Timezone,
+			CurrentUsed:    n.TrafficLimit.CurrentUsed,
+			LastResetAt:    n.TrafficLimit.LastResetAt,
+			NextResetAt:    n.TrafficLimit.NextResetAt,
+			SuspendedAt:    n.TrafficLimit.SuspendedAt,
+			Status:         n.TrafficLimit.Status,
 		}
 	}
 

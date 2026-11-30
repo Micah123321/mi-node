@@ -20,6 +20,7 @@ import (
 	"github.com/xtls/xray-core/transport"
 
 	"github.com/micah123321/mi-node/internal/access"
+	"github.com/micah123321/mi-node/internal/model"
 	"github.com/micah123321/mi-node/internal/nlog"
 )
 
@@ -93,6 +94,13 @@ type LimitDispatcher struct {
 	connCount         atomic.Int64 // total active connections tracked by dispatcher
 	disableDeviceGate bool
 	connEpoch         uint64 // protected by mu; invalidates leases on reset
+	identities        map[string]*dispatchIdentity
+	links             map[*connectionLease]*transport.Link
+}
+
+type dispatchIdentity struct {
+	uid   int
+	token string
 }
 
 // ipCounter serializes admission and retirement for a single unlimited user.
@@ -106,6 +114,11 @@ type ipCounter struct {
 // connectionLease owns the exact admission state, independent of later limits.
 type connectionLease struct {
 	email, sourceIP string
+	authEmail       string
+	identity        *dispatchIdentity
+	accountID       int
+	cancel          context.CancelFunc
+	inbound         net.Conn
 	epoch           uint64
 	limited         map[string]int
 	unlimited       *ipCounter
@@ -133,9 +146,16 @@ func (d *LimitDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*
 		return nil, err
 	}
 
+	if lease != nil {
+		ctx, lease.cancel = context.WithCancel(ctx)
+		lease.inbound = session.InboundFromContext(ctx).Conn
+	}
 	ctx, flow := d.accessContext(ctx, dest, email)
 	link, err := d.innerDisp.Dispatch(ctx, dest)
 	if err != nil {
+		if lease != nil && lease.cancel != nil {
+			lease.cancel()
+		}
 		d.delConn(lease)
 		return nil, err
 	}
@@ -144,7 +164,9 @@ func (d *LimitDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*
 		link.Writer = wrapAccessWriter(link.Writer, flow, destinationTarget(dest), true)
 	}
 	if email != "" {
-		d.trackLink(link, lease)
+		if !d.trackLink(link, lease) {
+			return nil, errors.New("user revoked")
+		}
 	}
 	return link, nil
 }
@@ -155,6 +177,10 @@ func (d *LimitDispatcher) DispatchLink(ctx context.Context, dest net.Destination
 		return err
 	}
 
+	if lease != nil {
+		ctx, lease.cancel = context.WithCancel(ctx)
+		lease.inbound = session.InboundFromContext(ctx).Conn
+	}
 	ctx, flow := d.accessContext(ctx, dest, email)
 	if flow != nil {
 		// Native DispatchLink always puts its own TimeoutWrapperReader around
@@ -162,7 +188,9 @@ func (d *LimitDispatcher) DispatchLink(ctx context.Context, dest net.Destination
 		link.Reader = &accessReader{Reader: link.Reader, flow: flow, target: destinationTarget(dest)}
 	}
 	if email != "" {
-		d.trackLink(link, lease)
+		if !d.trackLink(link, lease) {
+			return errors.New("user revoked")
+		}
 	}
 	err = d.innerDisp.DispatchLink(ctx, dest, link)
 	if err != nil {
@@ -178,6 +206,14 @@ func (d *LimitDispatcher) identifyAndCheck(ctx context.Context, dest net.Destina
 		return "", nil, nil
 	}
 	email = si.User.Email
+	d.mu.RLock()
+	identity, exists := d.identities[email]
+	accountID := d.emailToAccount[email]
+	managed := d.identities != nil
+	d.mu.RUnlock()
+	if managed && (!exists || !credentialMatches(si.User, identity.token)) {
+		return "", nil, errors.New("user revoked")
+	}
 	if inst := core.FromContext(ctx); inst != nil {
 		if bm, ok := inst.GetFeature(bandwidth.ManagerType()).(bandwidth.Manager); ok && bm.GetUserLimiter(email) != nil {
 			// Raw splice bypasses RateLimitWriter and cannot see its nested stats counter.
@@ -187,7 +223,7 @@ func (d *LimitDispatcher) identifyAndCheck(ctx context.Context, dest net.Destina
 	}
 	if d.disableDeviceGate {
 		d.mu.RLock()
-		lease = &connectionLease{epoch: d.connEpoch}
+		lease = &connectionLease{epoch: d.connEpoch, authEmail: email, identity: identity, accountID: accountID}
 		d.mu.RUnlock()
 		return email, lease, nil
 	}
@@ -197,21 +233,82 @@ func (d *LimitDispatcher) identifyAndCheck(ctx context.Context, dest net.Destina
 		nlog.Core().Debug("xray: device limit exceeded", "email", email, "ip", sourceIP)
 		return "", nil, errors.New("device limit exceeded for " + email)
 	}
+	lease.authEmail, lease.identity, lease.accountID = email, identity, accountID
 	return email, lease, nil
 }
 
 // trackLink leaves core-owned readers intact for mux/XUDP close paths.
-func (d *LimitDispatcher) trackLink(link *transport.Link, lease *connectionLease) {
+func (d *LimitDispatcher) trackLink(link *transport.Link, lease *connectionLease) bool {
+	link.Writer = &closeTrackingWriter{Writer: link.Writer, onClose: func() { d.delConn(lease) }}
 	d.mu.Lock()
-	if lease.epoch == d.connEpoch && !lease.closed.Load() && !lease.tracked {
+	valid := lease.epoch == d.connEpoch && !lease.closed.Load() &&
+		(lease.authEmail == "" || d.identities == nil || (lease.identity != nil && d.identities[lease.authEmail] == lease.identity))
+	if valid && !lease.tracked {
 		lease.tracked = true
 		d.connCount.Add(1)
+		if d.links == nil {
+			d.links = make(map[*connectionLease]*transport.Link)
+		}
+		d.links[lease] = &transport.Link{Reader: link.Reader, Writer: link.Writer}
 	}
 	d.mu.Unlock()
+	if !valid {
+		d.closeLink(link, lease)
+	}
+	return valid
+}
 
-	link.Writer = &closeTrackingWriter{
-		Writer:  link.Writer,
-		onClose: func() { d.delConn(lease) },
+func (d *LimitDispatcher) closeLink(link *transport.Link, lease *connectionLease) {
+	if lease.cancel != nil {
+		lease.cancel()
+	}
+	if lease.inbound != nil {
+		_ = lease.inbound.Close()
+	}
+	// Interrupt both native pipe ends; keep their concrete reader types intact.
+	common.Interrupt(link.Reader)
+	common.Interrupt(link.Writer)
+	d.delConn(lease)
+}
+
+// RevokeUsers invalidates pending admissions before touching the inbound auth store.
+func (d *LimitDispatcher) RevokeUsers(users []model.UserSpec) {
+	d.mu.Lock()
+	if d.identities == nil {
+		d.identities = make(map[string]*dispatchIdentity)
+	}
+	for _, u := range users {
+		delete(d.identities, userEmail(u.ID))
+		delete(d.identities, u.UUID)
+	}
+	closing := make(map[*connectionLease]*transport.Link)
+	for lease, link := range d.links {
+		if lease.authEmail != "" && d.identities[lease.authEmail] != lease.identity {
+			closing[lease] = link
+		}
+	}
+	d.mu.Unlock()
+	for lease, link := range closing {
+		d.closeLink(link, lease)
+	}
+}
+
+func (d *LimitDispatcher) CloseUser(uuid string) {
+	d.mu.RLock()
+	accountID := 0
+	if identity := d.identities[uuid]; identity != nil && identity.uid == d.emailToAccount[uuid] {
+		accountID = identity.uid
+	}
+	closing := make(map[*connectionLease]*transport.Link)
+	for lease, link := range d.links {
+		exact := lease.authEmail == uuid || (lease.identity != nil && lease.identity.token == uuid)
+		if exact || (accountID > 0 && lease.accountID == accountID) {
+			closing[lease] = link
+		}
+	}
+	d.mu.RUnlock()
+	for lease, link := range closing {
+		d.closeLink(link, lease)
 	}
 }
 
@@ -236,8 +333,29 @@ func (d *LimitDispatcher) Close() error {
 // ─── Limit management (called by Xray kernel) ──────────────────────────────
 
 func (d *LimitDispatcher) UpdateLimits(emailToUID map[string]int, deviceLimits, _ map[string]int, billing ...map[string]int) {
+	d.updateLimits(emailToUID, deviceLimits, nil, billing...)
+}
+
+func (d *LimitDispatcher) updateLimits(emailToUID map[string]int, deviceLimits map[string]int, tokens map[string]string, billing ...map[string]int) {
 	d.mu.Lock()
-	defer d.mu.Unlock()
+	identities := make(map[string]*dispatchIdentity, len(emailToUID))
+	for email, uid := range emailToUID {
+		identity := d.identities[email]
+		if identity == nil || identity.uid != uid || (tokens != nil && identity.token != tokens[email]) {
+			identity = &dispatchIdentity{uid: uid}
+			if tokens != nil {
+				identity.token = tokens[email]
+			}
+		}
+		identities[email] = identity
+	}
+	d.identities = identities
+	closing := make(map[*connectionLease]*transport.Link)
+	for lease, link := range d.links {
+		if lease.authEmail != "" && identities[lease.authEmail] != lease.identity {
+			closing[lease] = link
+		}
+	}
 	if d.emailToUID == nil {
 		d.emailToUID = make(map[string]int)
 	}
@@ -266,6 +384,10 @@ func (d *LimitDispatcher) UpdateLimits(emailToUID map[string]int, deviceLimits, 
 		}
 	}
 	d.deviceLimits = limits
+	d.mu.Unlock()
+	for lease, link := range closing {
+		d.closeLink(link, lease)
+	}
 }
 
 func (d *LimitDispatcher) ResetConns() {
@@ -274,6 +396,7 @@ func (d *LimitDispatcher) ResetConns() {
 	d.connEpoch++
 	d.limitedIPs = make(map[string]map[string]int)
 	d.unlimitedIPs.Clear()
+	d.links = nil
 	d.connCount.Store(0)
 }
 
@@ -427,13 +550,9 @@ func (d *LimitDispatcher) delConn(lease *connectionLease) {
 	if lease == nil || !lease.closed.CompareAndSwap(false, true) {
 		return
 	}
-	if lease.limited != nil {
-		d.mu.Lock()
-		defer d.mu.Unlock()
-	} else {
-		d.mu.RLock()
-		defer d.mu.RUnlock()
-	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	delete(d.links, lease)
 	if lease.epoch != d.connEpoch {
 		return
 	}

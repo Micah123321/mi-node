@@ -109,20 +109,27 @@ type key struct {
 	BucketAt int64
 }
 
+const collectorShards = 64
+
+type collectorShard struct {
+	mu      sync.Mutex
+	config  Config
+	entries map[key]Entry
+	dropped int64
+}
+
 // Collector keeps at most MaxEntries rows, including unknown destinations.
 // Rejected observations increment DroppedEntries; the billing reconciler fills
 // their missing bytes. There is deliberately no unbounded overflow/user map.
 type Collector struct {
-	mu      sync.Mutex
-	config  Config
+	shards  [collectorShards]collectorShard
 	enabled atomic.Bool
-	entries map[key]Entry
-	dropped int64
+	size    atomic.Int64 // shared only when admitting a new row
 	now     func() time.Time
 }
 
 func NewCollector(cfg Config) *Collector {
-	c := &Collector{entries: make(map[key]Entry), now: time.Now}
+	c := &Collector{now: time.Now}
 	c.Configure(cfg)
 	return c
 }
@@ -131,13 +138,28 @@ func NewCollector(cfg Config) *Collector {
 // rows; existing rows remain bounded by the previous limit until the next drain.
 func (c *Collector) Configure(cfg Config) {
 	cfg = cfg.Normalize()
-	c.mu.Lock()
-	c.config = cfg
+	c.lockShards()
+	for i := range c.shards {
+		c.shards[i].config = cfg
+	}
 	c.enabled.Store(cfg.Enabled)
-	c.mu.Unlock()
+	c.unlockShards()
 }
 
 func (c *Collector) Enabled() bool { return c != nil && c.enabled.Load() }
+
+// All multi-shard operations use the same order; packet writes take one lock.
+func (c *Collector) lockShards() {
+	for i := range c.shards {
+		c.shards[i].mu.Lock()
+	}
+}
+
+func (c *Collector) unlockShards() {
+	for i := len(c.shards) - 1; i >= 0; i-- {
+		c.shards[i].mu.Unlock()
+	}
+}
 
 func (c *Collector) record(uid int, target Target, u, d, connections int64) bool {
 	if !c.Enabled() || uid <= 0 || (u <= 0 && d <= 0) {
@@ -149,19 +171,29 @@ func (c *Collector) record(uid int, target Target, u, d, connections int64) bool
 	if d < 0 {
 		d = 0
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if !c.config.Enabled {
+	s := &c.shards[uint(uid)%collectorShards]
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.config.Enabled {
 		return false
 	}
 	at := c.now().Unix()
-	bucket := at - at%int64(c.config.BucketSeconds)
+	bucket := at - at%int64(s.config.BucketSeconds)
 	k := key{UserID: uid, Target: target, BucketAt: bucket}
-	e, found := c.entries[k]
+	e, found := s.entries[k]
 	if !found {
-		if len(c.entries) >= c.config.MaxEntries {
-			c.dropped++
-			return false
+		for {
+			size := c.size.Load()
+			if size >= int64(s.config.MaxEntries) {
+				s.dropped++
+				return false
+			}
+			if c.size.CompareAndSwap(size, size+1) {
+				break
+			}
+		}
+		if s.entries == nil {
+			s.entries = make(map[key]Entry)
 		}
 		e = Entry{UserID: uid, Domain: target.Domain, IP: target.IP, Port: target.Port, Network: target.Network, DomainSource: target.DomainSource, BucketAt: bucket, FirstSeen: at}
 	}
@@ -169,7 +201,7 @@ func (c *Collector) record(uid int, target Target, u, d, connections int64) bool
 	e.Upload += u
 	e.Download += d
 	e.Connections += connections
-	c.entries[k] = e
+	s.entries[k] = e
 	return true
 }
 
@@ -179,15 +211,24 @@ func (c *Collector) Drain() Snapshot {
 	if c == nil {
 		return Snapshot{Entries: []Entry{}}
 	}
-	c.mu.Lock()
-	entries := c.entries
-	dropped := c.dropped
-	c.entries = make(map[key]Entry)
-	c.dropped = 0
-	c.mu.Unlock()
-	out := Snapshot{Entries: make([]Entry, 0, len(entries)), DroppedEntries: dropped}
-	for _, e := range entries {
-		out.Entries = append(out.Entries, e)
+	// Freeze every shard before swapping any of them: concurrent drains each
+	// take one global cut, rather than interleaving per-user snapshots.
+	c.lockShards()
+	var entries [collectorShards]map[key]Entry
+	out := Snapshot{Entries: make([]Entry, 0, int(c.size.Load()))}
+	for i := range c.shards {
+		s := &c.shards[i]
+		entries[i] = s.entries
+		out.DroppedEntries += s.dropped
+		s.entries = nil
+		s.dropped = 0
+	}
+	c.size.Store(0)
+	c.unlockShards()
+	for _, shard := range entries {
+		for _, e := range shard {
+			out.Entries = append(out.Entries, e)
+		}
 	}
 	sort.Slice(out.Entries, func(i, j int) bool {
 		a, b := out.Entries[i], out.Entries[j]

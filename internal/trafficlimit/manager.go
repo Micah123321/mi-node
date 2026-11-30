@@ -3,8 +3,10 @@ package trafficlimit
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,6 +16,9 @@ import (
 const (
 	StatusNormal    = "normal"
 	StatusSuspended = "suspended"
+
+	AccountingModeProxy         = "proxy"
+	AccountingModeBidirectional = "bidirectional"
 )
 
 type Action int
@@ -25,52 +30,69 @@ const (
 )
 
 type Config struct {
-	Enabled     bool
-	Limit       int64
-	ResetDay    int
-	ResetTime   string
-	Timezone    string
-	CurrentUsed int64
-	LastResetAt int64
-	NextResetAt int64
-	SuspendedAt int64
-	Status      string
+	AccountingMode string
+	Enabled        bool
+	Limit          int64
+	ResetDay       int
+	ResetTime      string
+	Timezone       string
+	CurrentUsed    int64
+	LastResetAt    int64
+	NextResetAt    int64
+	SuspendedAt    int64
+	Status         string
 }
 
 type State struct {
-	Used        int64  `json:"used"`
-	Suspended   bool   `json:"suspended"`
-	LastResetAt int64  `json:"last_reset_at"`
-	NextResetAt int64  `json:"next_reset_at"`
-	SuspendedAt int64  `json:"suspended_at"`
-	Timezone    string `json:"timezone"`
+	AccountingMode string `json:"accounting_mode"`
+	Used           int64  `json:"used"`
+	Suspended      bool   `json:"suspended"`
+	LastResetAt    int64  `json:"last_reset_at"`
+	NextResetAt    int64  `json:"next_reset_at"`
+	SuspendedAt    int64  `json:"suspended_at"`
+	Timezone       string `json:"timezone"`
 }
 
 type Snapshot struct {
-	Enabled     bool   `json:"enabled"`
-	Limit       int64  `json:"limit"`
-	Used        int64  `json:"used"`
-	Suspended   bool   `json:"suspended"`
-	LastResetAt int64  `json:"last_reset_at"`
-	NextResetAt int64  `json:"next_reset_at"`
-	SuspendedAt int64  `json:"suspended_at"`
-	Status      string `json:"status"`
+	AccountingMode string `json:"accounting_mode"`
+	Enabled        bool   `json:"enabled"`
+	Limit          int64  `json:"limit"`
+	Used           int64  `json:"used"`
+	Suspended      bool   `json:"suspended"`
+	LastResetAt    int64  `json:"last_reset_at"`
+	NextResetAt    int64  `json:"next_reset_at"`
+	SuspendedAt    int64  `json:"suspended_at"`
+	Status         string `json:"status"`
+}
+
+// This checkpoint survives rewrites by versions whose State has no accounting mode.
+// Pending records are written before the legacy-compatible state file.
+type accountingCheckpoint struct {
+	Version  int    `json:"version"`
+	Pending  bool   `json:"pending"`
+	State    State  `json:"state"`
+	Previous *State `json:"previous,omitempty"`
 }
 
 type Manager struct {
-	mu    sync.Mutex
-	path  string
-	now   func() time.Time
-	cfg   Config
-	state State
+	mu               sync.Mutex
+	path             string
+	now              func() time.Time
+	cfg              Config
+	state            State
+	loadErr          error
+	persisted        *State
+	dirty            bool
+	legacyCheckpoint *State
+	writeFile        func(string, any) error
 }
 
 func New(path string, now func() time.Time) *Manager {
 	if now == nil {
 		now = time.Now
 	}
-	m := &Manager{path: path, now: now}
-	_ = m.load()
+	m := &Manager{path: path, now: now, writeFile: writeAccountingFile}
+	m.loadErr = m.load()
 	return m
 }
 
@@ -78,11 +100,18 @@ func (m *Manager) Configure(cfg Config) (Action, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if m.loadErr != nil {
+		return ActionNone, m.loadErr
+	}
+	cfg = normalizeConfig(cfg)
 	wasSuspended := m.state.Suspended
-	m.cfg = normalizeConfig(cfg)
+	if err := m.reconcileLegacyLocked(cfg); err != nil {
+		return ActionNone, err
+	}
+	m.cfg = cfg
 
 	if !m.cfg.Enabled {
-		m.state = State{}
+		m.state = State{AccountingMode: m.cfg.AccountingMode}
 		return actionForTransition(wasSuspended, false), m.save()
 	}
 
@@ -92,11 +121,16 @@ func (m *Manager) Configure(cfg Config) (Action, error) {
 		m.state.LastResetAt = m.cfg.LastResetAt
 		m.state.Suspended = false
 		m.state.SuspendedAt = 0
-	} else if m.cfg.LastResetAt == m.state.LastResetAt && m.cfg.CurrentUsed > m.state.Used {
-		// Reconcile same-cycle usage monotonically; older cycles must not refill a reset quota.
-		m.state.Used = m.cfg.CurrentUsed
+	} else {
+		// Convert local usage before comparing the already-converted panel baseline.
+		m.state.Used = convertAccountingUsage(m.state.Used, m.state.AccountingMode, m.cfg.AccountingMode)
+		if m.cfg.LastResetAt == m.state.LastResetAt {
+			// Older cycles must not refill a reset quota.
+			m.state.Used = maxInt64(m.state.Used, m.cfg.CurrentUsed)
+		}
 	}
 
+	m.state.AccountingMode = m.cfg.AccountingMode
 	m.state.Timezone = m.cfg.Timezone
 	if m.cfg.NextResetAt > m.state.LastResetAt {
 		m.state.NextResetAt = m.cfg.NextResetAt
@@ -125,44 +159,64 @@ func (m *Manager) AddTraffic(upload, download int64) (Action, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if m.loadErr != nil {
+		return ActionNone, m.loadErr
+	}
+	if m.legacyCheckpoint != nil {
+		return ActionNone, m.legacyReconciliationError()
+	}
 	if !m.enabledLocked() {
-		return ActionNone, nil
+		return ActionNone, m.retrySaveLocked()
 	}
 
-	if action, err := m.resetIfDueLocked(m.now()); action != ActionNone || err != nil {
-		return action, err
+	resetAction, err := m.resetIfDueLocked(m.now())
+	if err != nil {
+		return resetAction, err
 	}
 
-	delta := maxInt64(0, upload) + maxInt64(0, download)
+	delta := saturatingAdd(maxInt64(0, upload), maxInt64(0, download))
+	if m.cfg.AccountingMode == AccountingModeBidirectional {
+		delta = saturatingAdd(delta, delta)
+	}
 	if delta == 0 {
-		return ActionNone, nil
+		return resetAction, m.retrySaveLocked()
 	}
 
-	m.state.Used += delta
+	m.state.Used = saturatingAdd(m.state.Used, delta)
 	if !m.state.Suspended && m.state.Used >= m.cfg.Limit {
 		m.state.Suspended = true
 		m.state.SuspendedAt = m.now().Unix()
 		return ActionSuspend, m.save()
 	}
 
-	return ActionNone, m.save()
+	return resetAction, m.save()
 }
 
 func (m *Manager) CheckReset() (Action, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if m.loadErr != nil {
+		return ActionNone, m.loadErr
+	}
+	if m.legacyCheckpoint != nil {
+		return ActionNone, m.legacyReconciliationError()
+	}
 	if !m.enabledLocked() {
-		return ActionNone, nil
+		return ActionNone, m.retrySaveLocked()
 	}
 
-	return m.resetIfDueLocked(m.now())
+	action, err := m.resetIfDueLocked(m.now())
+	if err != nil {
+		return action, err
+	}
+	return action, m.retrySaveLocked()
 }
 
 func (m *Manager) CanRun() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return !m.enabledLocked() || !m.state.Suspended
+	return m.loadErr == nil && m.legacyCheckpoint == nil && (!m.enabledLocked() || !m.state.Suspended)
 }
 
 func (m *Manager) Snapshot() Snapshot {
@@ -174,15 +228,20 @@ func (m *Manager) Snapshot() Snapshot {
 		status = StatusSuspended
 	}
 
+	mode := normalizeAccountingMode(m.state.AccountingMode)
+	if m.legacyCheckpoint != nil {
+		mode = ""
+	}
 	return Snapshot{
-		Enabled:     m.enabledLocked(),
-		Limit:       m.cfg.Limit,
-		Used:        m.state.Used,
-		Suspended:   m.state.Suspended,
-		LastResetAt: m.state.LastResetAt,
-		NextResetAt: m.state.NextResetAt,
-		SuspendedAt: m.state.SuspendedAt,
-		Status:      status,
+		AccountingMode: mode,
+		Enabled:        m.enabledLocked(),
+		Limit:          m.cfg.Limit,
+		Used:           m.state.Used,
+		Suspended:      m.state.Suspended,
+		LastResetAt:    m.state.LastResetAt,
+		NextResetAt:    m.state.NextResetAt,
+		SuspendedAt:    m.state.SuspendedAt,
+		Status:         status,
 	}
 }
 
@@ -223,35 +282,189 @@ func (m *Manager) refreshNextResetLocked(now time.Time) {
 	}
 }
 
+// A legacy file can mix a charged baseline with 1x increments. Neither its
+// numeric equality with the checkpoint nor a matching current mode proves its
+// units: a panel mode change may have occurred while the old writer was active.
+func (m *Manager) reconcileLegacyLocked(cfg Config) error {
+	checkpoint := m.legacyCheckpoint
+	if checkpoint == nil {
+		return nil
+	}
+	if !cfg.Enabled || cfg.LastResetAt > m.state.LastResetAt {
+		// Configure will replace the entire usage baseline in these cases.
+		m.legacyCheckpoint = nil
+		return nil
+	}
+
+	// Compare bounds in the requested units, never convert the legacy value as
+	// if the historical checkpoint described the legacy writer's current mode.
+	upper := convertAccountingUsage(m.state.Used, AccountingModeProxy, cfg.AccountingMode)
+	lower := int64(0)
+	if checkpoint.LastResetAt == m.state.LastResetAt {
+		lower = convertAccountingUsage(checkpoint.Used, checkpoint.AccountingMode, cfg.AccountingMode)
+	}
+	if cfg.LastResetAt == m.state.LastResetAt {
+		lower = maxInt64(lower, cfg.CurrentUsed)
+	}
+	if lower < upper {
+		return m.legacyReconciliationError()
+	}
+	m.state.Used = lower
+	m.state.AccountingMode = cfg.AccountingMode
+	m.legacyCheckpoint = nil
+	return nil
+}
+
+func (m *Manager) legacyReconciliationError() error {
+	return fmt.Errorf("legacy traffic accounting units are ambiguous; reconcile %s and its .accounting checkpoint with a current-cycle panel baseline or an explicit reset before restarting", m.path)
+}
+
 func (m *Manager) load() error {
 	if m.path == "" {
 		return nil
 	}
+	var checkpoint accountingCheckpoint
+	checkpointData, err := os.ReadFile(m.path + ".accounting")
+	hasCheckpoint := err == nil
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("read traffic accounting checkpoint: %w", err)
+	}
+	if hasCheckpoint {
+		if err := json.Unmarshal(checkpointData, &checkpoint); err != nil {
+			return fmt.Errorf("decode traffic accounting checkpoint: %w", err)
+		}
+		if checkpoint.Version != 1 || checkpoint.State.Used < 0 ||
+			(checkpoint.State.AccountingMode != AccountingModeProxy && checkpoint.State.AccountingMode != AccountingModeBidirectional) {
+			return fmt.Errorf("invalid traffic accounting checkpoint: version=%d mode=%q", checkpoint.Version, checkpoint.State.AccountingMode)
+		}
+	}
+
 	data, err := os.ReadFile(m.path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	var state State
+	if err == nil {
+		err = json.Unmarshal(data, &state)
+	}
 	if err != nil {
+		if hasCheckpoint {
+			// Recover the last durable transaction, including a torn legacy write.
+			m.state = checkpoint.State
+			m.dirty = true
+			return nil
+		}
 		if os.IsNotExist(err) {
 			return nil
 		}
 		return err
 	}
-	return json.Unmarshal(data, &m.state)
+
+	persisted := state
+	m.persisted = &persisted
+	m.dirty = !hasCheckpoint || checkpoint.Pending || checkpoint.State != state
+	if hasCheckpoint && checkpoint.Pending {
+		m.state = checkpoint.State
+		// An exact Previous is recoverable even when the target halves usage or
+		// disables the quota. Other mode-less files may include intervening traffic.
+		if state.AccountingMode == "" && (checkpoint.Previous == nil || state != *checkpoint.Previous) {
+			// A legacy writer intervened before commit; its baseline unit is ambiguous.
+			return fmt.Errorf("incomplete traffic accounting transaction was changed by a legacy writer; reconcile %s and its .accounting checkpoint before restarting", m.path)
+		}
+		state = checkpoint.State
+	} else if hasCheckpoint && state.AccountingMode == "" {
+		if state.LastResetAt < checkpoint.State.LastResetAt {
+			state = checkpoint.State
+		} else {
+			// A checkpoint identifies its own units, not those of a later legacy writer.
+			m.legacyCheckpoint = &checkpoint.State
+		}
+	}
+	if m.legacyCheckpoint == nil {
+		state.AccountingMode = normalizeAccountingMode(state.AccountingMode)
+	}
+	state.Used = maxInt64(0, state.Used)
+	m.state = state
+	return nil
+}
+
+func (m *Manager) retrySaveLocked() error {
+	if !m.dirty {
+		return nil
+	}
+	return m.save()
 }
 
 func (m *Manager) save() error {
 	if m.path == "" {
+		m.dirty = false
 		return nil
 	}
+	if !m.dirty && m.persisted != nil && *m.persisted == m.state {
+		return nil
+	}
+	m.dirty = true
 	if err := os.MkdirAll(filepath.Dir(m.path), 0o755); err != nil {
 		return err
 	}
-	data, err := json.MarshalIndent(m.state, "", "  ")
+	checkpoint := accountingCheckpoint{Version: 1, Pending: true, State: m.state, Previous: m.persisted}
+	if err := m.writeFile(m.path+".accounting", checkpoint); err != nil {
+		return err
+	}
+	if err := m.writeFile(m.path, m.state); err != nil {
+		return err
+	}
+	persisted := m.state
+	m.persisted = &persisted
+	checkpoint.Pending = false
+	checkpoint.Previous = nil
+	if err := m.writeFile(m.path+".accounting", checkpoint); err != nil {
+		return err
+	}
+	m.dirty = false
+	return nil
+}
+
+func writeAccountingFile(path string, value any) error {
+	data, err := json.MarshalIndent(value, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(m.path, data, 0o644)
+	file, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	defer file.Close()
+	if err := file.Chmod(0o644); err != nil {
+		return err
+	}
+	if _, err := file.Write(data); err != nil {
+		return err
+	}
+	if err := file.Sync(); err != nil {
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(file.Name(), path); err != nil {
+		return err
+	}
+	// Windows does not support syncing a directory through os.File.
+	if runtime.GOOS != "windows" {
+		dir, err := os.Open(filepath.Dir(path))
+		if err != nil {
+			return err
+		}
+		defer dir.Close()
+		return dir.Sync()
+	}
+	return nil
 }
 
 func normalizeConfig(cfg Config) Config {
+	cfg.AccountingMode = normalizeAccountingMode(cfg.AccountingMode)
 	if cfg.Limit <= 0 {
 		cfg.Enabled = false
 	}
@@ -263,6 +476,33 @@ func normalizeConfig(cfg Config) Config {
 	cfg.Timezone = normalizeTimezone(cfg.Timezone)
 	cfg.CurrentUsed = maxInt64(0, cfg.CurrentUsed)
 	return cfg
+}
+
+func normalizeAccountingMode(mode string) string {
+	if mode == AccountingModeBidirectional {
+		return AccountingModeBidirectional
+	}
+	return AccountingModeProxy
+}
+
+func convertAccountingUsage(used int64, fromMode, toMode string) int64 {
+	used = maxInt64(0, used)
+	fromMode, toMode = normalizeAccountingMode(fromMode), normalizeAccountingMode(toMode)
+	if fromMode == toMode {
+		return used
+	}
+	if toMode == AccountingModeBidirectional {
+		return saturatingAdd(used, used)
+	}
+	return used / 2
+}
+
+// Both operands are nonnegative byte counts.
+func saturatingAdd(a, b int64) int64 {
+	if a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
 }
 
 func nextResetAfter(from time.Time, cfg Config) time.Time {

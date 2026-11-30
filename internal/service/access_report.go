@@ -46,7 +46,7 @@ func (s *Service) configureAccess(nc *model.NodeSpec) {
 	s.accessConfig = cfg
 	if !cfg.Enabled {
 		s.accessPending = nil
-		s.accessDropped = 0
+		s.accessSampleDropped = 0
 	}
 	s.accessMu.Unlock()
 }
@@ -69,11 +69,11 @@ func (s *Service) prepareAccessReport(billingID string, totals map[int][2]int64)
 		return nil
 	}
 	snapshot := p.DrainAccess()
-	s.accessDropped += snapshot.DroppedEntries
+	s.accessSampleDropped += snapshot.DroppedEntries
 	merged := make(map[string]access.Entry, len(s.accessPending)+len(snapshot.Entries))
 	add := func(e access.Entry) {
 		if e.UserID <= 0 || e.Upload < 0 || e.Download < 0 {
-			s.accessDropped++
+			s.accessSampleDropped++
 			return
 		}
 		key := accessKey(e)
@@ -91,7 +91,7 @@ func (s *Service) prepareAccessReport(billingID string, totals map[int][2]int64)
 		} else if len(merged) < maxAccessEntries {
 			merged[key] = e
 		} else {
-			s.accessDropped++
+			s.accessSampleDropped++
 		}
 	}
 	for _, e := range s.accessPending {
@@ -115,7 +115,7 @@ func (s *Service) prepareAccessReport(billingID string, totals map[int][2]int64)
 	entries := make([]access.Entry, 0, len(merged)+len(totals))
 	pending := make([]access.Entry, 0)
 	coverage := "complete"
-	if s.accessDropped > 0 {
+	if s.accessSampleDropped > 0 {
 		coverage = "partial"
 	}
 	for _, key := range keys {
@@ -140,7 +140,7 @@ func (s *Service) prepareAccessReport(billingID string, totals map[int][2]int64)
 			if e.LastSeen >= now-3600 {
 				pending = append(pending, e)
 			} else {
-				s.accessDropped++
+				s.accessSampleDropped++
 				coverage = "partial"
 			}
 		}
@@ -162,11 +162,11 @@ func (s *Service) prepareAccessReport(billingID string, totals map[int][2]int64)
 	if len(entries) > maxAccessEntries {
 		// The protocol bounds a request. Never let detail cardinality stop billing.
 		nlog.Core().Warn("access report exceeds entry limit; retaining no fabricated attribution", "entries", len(entries))
-		s.accessDropped += int64(len(entries))
+		s.accessSampleDropped += int64(len(entries))
 		return nil
 	}
-	report := &controlplane.AccessReport{Version: 1, ReportID: "access-" + billingID, BillingReportID: billingID, Kernel: s.kernel.Name(), ObservedAt: now, Coverage: coverage, DroppedEntries: s.accessDropped, Totals: copiedTotals, Entries: entries}
-	s.accessDropped = 0
+	report := &controlplane.AccessReport{Version: 1, ReportID: "access-" + billingID, BillingReportID: billingID, Kernel: s.kernel.Name(), ObservedAt: now, Coverage: coverage, DroppedEntries: s.accessSampleDropped, Totals: copiedTotals, Entries: entries}
+	s.accessSampleDropped = 0
 	return report
 }
 
@@ -181,34 +181,47 @@ func (s *Service) enqueueAccessReport(report controlplane.AccessReport) error {
 			return nil
 		}
 	}
-	queue := append(append([]controlplane.AccessReport(nil), s.accessQueue...), report)
-	if len(queue) > 512 {
-		// Bound disk usage during extended outages. The next report exposes the gap.
-		s.accessDropped += int64(len(queue[0].Entries))
-		clear(queue[:len(queue)-512])
-		queue = queue[len(queue)-512:]
-		nlog.Core().Warn("access spool backlog limit reached; oldest detail batch expired")
+	for _, id := range s.accessProgress.Receipts {
+		if id == report.ReportID {
+			return nil
+		}
 	}
+	// Queue losses never enter the billing snapshot. Transfer them with the append.
+	report.DroppedEntries += s.accessDropped
+	if report.DroppedEntries > 0 {
+		report.Coverage = "partial"
+	}
+	encoded, err := encodeAccessBatch(s.accessProgress.Identity, report)
+	if err != nil {
+		return err
+	}
+	if len(encoded) > maxAccessSpoolBytes-4096 {
+		return fmt.Errorf("access batch exceeds spool capacity")
+	}
+	drop, dropped := 0, int64(0)
 	for {
-		encoded, err := json.Marshal(queue)
+		next, err := s.nextAccessProgressLocked(drop, &report, encoded, dropped)
 		if err != nil {
 			return err
 		}
-		if len(encoded) < maxAccessSpoolBytes-4096 {
+		if next.Tail-next.Head <= 512 && accessProgressFits(next) {
 			break
 		}
-		if len(queue) <= 1 {
+		if s.accessInFlight != "" {
+			return errAccessHeadBusy
+		}
+		if drop == len(s.accessQueue) {
 			return fmt.Errorf("access batch exceeds spool capacity")
 		}
-		s.accessDropped += int64(len(queue[0].Entries))
-		queue[0] = controlplane.AccessReport{}
-		queue = queue[1:]
-		nlog.Core().Warn("access spool byte limit reached; oldest detail batch expired")
+		dropped += accessReportLoss(s.accessQueue[drop])
+		drop++
 	}
-	if err := s.persistAccessQueueLocked(queue); err != nil {
+	if err := s.commitAccessQueueLocked(drop, &report, encoded, dropped); err != nil {
 		return err
 	}
-	s.accessQueue = queue
+	if drop > 0 {
+		nlog.Core().Warn("access spool capacity reached; oldest detail batches expired", "batches", drop)
+	}
 	return nil
 }
 
@@ -227,7 +240,7 @@ func (s *Service) deferAccessReport(report controlplane.AccessReport) {
 			break
 		}
 		s.accessMu.Lock()
-		s.accessDropped += int64(len(s.deferredAccess[0].Entries))
+		s.accessDropped += accessReportLoss(s.deferredAccess[0])
 		s.accessMu.Unlock()
 		s.deferredAccess[0] = controlplane.AccessReport{}
 		s.deferredAccess = s.deferredAccess[1:]
@@ -289,28 +302,34 @@ func (s *Service) sendAccessReport(ctx context.Context) error {
 		s.accessMu.Unlock()
 		return nil
 	}
+	if s.accessInFlight != "" {
+		s.accessMu.Unlock()
+		return errAccessHeadBusy
+	}
 	report := s.accessQueue[0]
+	s.accessInFlight = report.ReportID
 	s.accessMu.Unlock()
 	err := sink.ReportAccess(ctx, report)
+	s.accessMu.Lock()
+	defer s.accessMu.Unlock()
+	defer func() { s.accessInFlight = "" }()
 	expired := errors.Is(err, panel.ErrAccessReportExpired)
 	if err != nil && !expired {
 		return err
 	}
-	s.accessMu.Lock()
-	defer s.accessMu.Unlock()
-	if expired {
-		s.accessDropped += int64(len(report.Entries))
-		nlog.Core().Warn("expired access batch skipped; continuing fresh details", "report_id", report.ReportID)
+	if err := s.loadAccessSpoolLocked(); err != nil {
+		return err
 	}
-	// Enqueue can append, but only the admitted worker removes the head.
 	if len(s.accessQueue) > 0 && s.accessQueue[0].ReportID == report.ReportID {
-		if err := s.persistAccessQueueLocked(s.accessQueue[1:]); err != nil {
+		dropped := s.accessDropped
+		if expired {
+			dropped += accessReportLoss(report)
+		}
+		if err := s.commitAccessQueueLocked(1, nil, nil, dropped); err != nil {
 			return err
 		}
-		s.accessQueue[0] = controlplane.AccessReport{}
-		s.accessQueue = s.accessQueue[1:]
-		if len(s.accessQueue) == 0 {
-			s.accessQueue = nil
+		if expired {
+			nlog.Core().Warn("expired access batch skipped; continuing fresh details", "report_id", report.ReportID)
 		}
 	}
 	return nil
@@ -332,4 +351,46 @@ func (s *Service) flushAccessReports(ctx context.Context) error {
 			return err
 		}
 	}
+}
+
+var errAccessHeadBusy = errors.New("access head is in flight; retry admission")
+
+func accessReportLoss(report controlplane.AccessReport) int64 {
+	return int64(len(report.Entries)) + report.DroppedEntries
+}
+
+// Only the accounting worker reads reportQueue/deferredAccess. The access worker
+// receives an ID-only snapshot under accessMu, including the last durable sources.
+func (s *Service) updateAccessSources(queue []*controlplane.ReportPayload, replace bool) {
+	s.accessMu.Lock()
+	defer s.accessMu.Unlock()
+	if replace || s.accessSources == nil {
+		s.accessSources = make(map[string]bool)
+	}
+	for _, payload := range queue {
+		if payload.Access != nil {
+			s.accessSources[payload.Access.ReportID] = true
+		}
+	}
+	for _, report := range s.deferredAccess {
+		s.accessSources[report.ReportID] = true
+	}
+}
+
+func (s *Service) loadBillingQueue() error {
+	if err := s.loadReportSpool(); err != nil {
+		return err
+	}
+	s.updateAccessSources(s.reportQueue, false)
+	return nil
+}
+
+func (s *Service) persistBillingQueue(queue []*controlplane.ReportPayload) error {
+	// Register candidates before publication; never discard the old durable set on error.
+	s.updateAccessSources(queue, false)
+	if err := s.persistReportQueue(queue); err != nil {
+		return err
+	}
+	s.updateAccessSources(queue, true)
+	return nil
 }

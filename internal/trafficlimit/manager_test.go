@@ -225,3 +225,40 @@ func TestManagerDelayedScheduledResetReconcilesPanelCycle(t *testing.T) {
 		})
 	}
 }
+
+func TestManagerPanelReconciliationPreservesCurrentCycleTraffic(t *testing.T) {
+	location := time.FixedZone("CST", 8*60*60)
+	now := time.Date(2026, 11, 11, 23, 40, 26, 0, location)
+	const gib int64 = 1024 * 1024 * 1024
+	path := filepath.Join(t.TempDir(), "traffic-limit.json")
+	manager := New(path, func() time.Time { return now })
+	stale := Config{Enabled: true, Limit: 300 * gib, CurrentUsed: 390 * gib,
+		ResetDay: 4, ResetTime: "00:00", Timezone: "Asia/Shanghai",
+		LastResetAt: time.Date(2026, 11, 4, 0, 0, 0, 0, location).Unix(),
+		NextResetAt: time.Date(2026, 12, 4, 0, 0, 0, 0, location).Unix()}
+	if action, err := manager.Configure(stale); err != nil || action != ActionSuspend {
+		t.Fatalf("initial poisoned quota: action=%v error=%v", action, err)
+	}
+	corrected := stale
+	corrected.CurrentUsed = 23 * gib
+	corrected.LastResetAt = now.Unix()
+	if action, err := manager.Configure(corrected); err != nil || action != ActionResume {
+		t.Fatalf("panel reconciliation: action=%v error=%v", action, err)
+	}
+	if got := manager.Snapshot().Used; got != 23*gib {
+		t.Fatalf("corrected usage=%d, want current-cycle 23 GiB", got)
+	}
+	if _, err := manager.AddTraffic(gib, gib); err != nil {
+		t.Fatal(err)
+	}
+	restored := New(path, func() time.Time { return now })
+	if action, err := restored.Configure(stale); err != nil || action != ActionNone {
+		t.Fatalf("delayed old config: action=%v error=%v", action, err)
+	}
+	if got := restored.Snapshot().Used; got != 25*gib {
+		t.Fatalf("restored usage=%d, want corrected quota plus 2 GiB new traffic", got)
+	}
+	if restored.Snapshot().NextResetAt != corrected.NextResetAt || !restored.CanRun() {
+		t.Fatal("reconciliation changed the monthly schedule or suspended the corrected node")
+	}
+}

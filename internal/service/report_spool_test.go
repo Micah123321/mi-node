@@ -24,6 +24,7 @@ func durableService(t *testing.T, dir, url string) *Service {
 	pc := config.PanelConfig{URL: url, NodeID: 1}
 	s := reportService(controlplane.NewPanelControlPlane(pc, config.WSConfig{}, config.KernelConfig{}))
 	s.cfg = &config.Config{Panel: pc, Kernel: config.KernelConfig{ConfigDir: dir}}
+	s.accessCanMigrate = func() bool { return false }
 	return s
 }
 

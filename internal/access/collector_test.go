@@ -191,3 +191,159 @@ func TestAccessWireContractAndMetadataNormalization(t *testing.T) {
 		t.Fatalf("invalid metadata %+v", invalid)
 	}
 }
+
+func TestCollectorShardsProgressIndependently(t *testing.T) {
+	c := NewCollector(Config{Enabled: true})
+	c.shards[1].mu.Lock()
+	done := make(chan struct{})
+	go func() { c.NewFlow(2, Target{}).Add(1, 2); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		c.shards[1].mu.Unlock()
+		t.Fatal("another user's shard blocked packet accounting")
+	}
+	c.shards[1].mu.Unlock()
+}
+
+func TestCollectorConcurrentGlobalLimitAndFirstRetainedObservation(t *testing.T) {
+	const workers = 128
+	c := NewCollector(Config{Enabled: true, MaxEntries: 7})
+	flows := make([]*Flow, workers)
+	var wg sync.WaitGroup
+	for i := range flows {
+		flows[i] = c.NewFlow(i+1, Target{})
+		wg.Add(1)
+		go func(f *Flow) { defer wg.Done(); f.Add(1, 2) }(flows[i])
+	}
+	wg.Wait()
+	first := c.Drain()
+	if len(first.Entries) != 7 || first.DroppedEntries != workers-7 {
+		t.Fatalf("global admission bound: %+v", first)
+	}
+	c.Configure(Config{Enabled: true, MaxEntries: workers})
+	for _, f := range flows {
+		f.Add(3, 5)
+	}
+	second := c.Drain()
+	_, _, starts1 := entryTotals(first)
+	_, _, starts2 := entryTotals(second)
+	if starts1+starts2 != workers {
+		t.Fatalf("first retained byte counts: %d + %d", starts1, starts2)
+	}
+}
+
+func TestCollectorConcurrentDrainsAndSharedFlowCountOnce(t *testing.T) {
+	c := NewCollector(Config{Enabled: true})
+	flow := c.NewFlow(1, Target{})
+	var writers, readers sync.WaitGroup
+	stop := make(chan struct{})
+	totals := make(chan [3]int64, 4)
+	for range 4 {
+		readers.Add(1)
+		go func() {
+			defer readers.Done()
+			var total [3]int64
+			for {
+				u, d, n := entryTotals(c.Drain())
+				total[0] += u
+				total[1] += d
+				total[2] += n
+				select {
+				case <-stop:
+					totals <- total
+					return
+				default:
+					runtime.Gosched()
+				}
+			}
+		}()
+	}
+	for range 16 {
+		writers.Add(1)
+		go func() {
+			defer writers.Done()
+			for range 500 {
+				flow.Add(3, 5)
+			}
+		}()
+	}
+	writers.Wait()
+	close(stop)
+	readers.Wait()
+	close(totals)
+	u, d, n := entryTotals(c.Drain())
+	for total := range totals {
+		u += total[0]
+		d += total[1]
+		n += total[2]
+	}
+	if u != 24000 || d != 40000 || n != 1 {
+		t.Fatalf("concurrent drains: %d/%d starts=%d", u, d, n)
+	}
+}
+
+func TestCollectorConfigureBarrierAndShrink(t *testing.T) {
+	c := NewCollector(Config{Enabled: true, MaxEntries: 10})
+	for uid := 1; uid <= 10; uid++ {
+		c.NewFlow(uid, Target{}).Add(1, 2)
+	}
+	c.Configure(Config{Enabled: true, MaxEntries: 1})
+	c.NewFlow(11, Target{}).Add(99, 99)
+	c.NewFlow(1, Target{}).Add(3, 5)
+	first := c.Drain()
+	if u, d, _ := entryTotals(first); len(first.Entries) != 10 || first.DroppedEntries != 1 || u != 13 || d != 25 {
+		t.Fatalf("shrink lost retained bytes or exceeded admission limit: %+v", first)
+	}
+	c.Configure(Config{})
+	var wg sync.WaitGroup
+	for uid := 1; uid <= 100; uid++ {
+		wg.Add(1)
+		go func(id int) { defer wg.Done(); c.NewFlow(id, Target{}).Add(1, 1) }(uid)
+	}
+	wg.Wait()
+	if s := c.Drain(); len(s.Entries) != 0 || s.DroppedEntries != 0 {
+		t.Fatalf("disable barrier: %+v", s)
+	}
+}
+
+func TestCollectorDrainTakesOneGlobalCut(t *testing.T) {
+	c := NewCollector(Config{Enabled: true})
+	first, second := c.NewFlow(2, Target{}), c.NewFlow(1, Target{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 10000 {
+			first.Add(1, 0)
+			second.Add(1, 0)
+		}
+	}()
+	var before, after int64
+	collect := func() {
+		for _, entry := range c.Drain().Entries {
+			if entry.UserID == 2 {
+				before += entry.Upload
+			} else {
+				after += entry.Upload
+			}
+		}
+		// Every real instant lies either between a pair of writes or after
+		// both. Draining shards independently can invent a larger difference.
+		if before < after || before-after > 1 {
+			t.Fatalf("snapshot is not one cut: %d/%d", before, after)
+		}
+	}
+	for {
+		collect()
+		select {
+		case <-done:
+			collect()
+			if before != 10000 || after != 10000 {
+				t.Fatalf("lost ordered writes: %d/%d", before, after)
+			}
+			return
+		default:
+			runtime.Gosched()
+		}
+	}
+}

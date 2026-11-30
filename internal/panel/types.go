@@ -229,16 +229,17 @@ type BaseConfig struct {
 }
 
 type TrafficLimitConfig struct {
-	Enabled     bool   `json:"enabled"`
-	Limit       int64  `json:"limit"`
-	ResetDay    int    `json:"reset_day"`
-	ResetTime   string `json:"reset_time"`
-	Timezone    string `json:"timezone"`
-	CurrentUsed int64  `json:"current_used"`
-	LastResetAt int64  `json:"last_reset_at"`
-	NextResetAt int64  `json:"next_reset_at"`
-	SuspendedAt int64  `json:"suspended_at"`
-	Status      string `json:"status"`
+	AccountingMode string `json:"accounting_mode"`
+	Enabled        bool   `json:"enabled"`
+	Limit          int64  `json:"limit"`
+	ResetDay       int    `json:"reset_day"`
+	ResetTime      string `json:"reset_time"`
+	Timezone       string `json:"timezone"`
+	CurrentUsed    int64  `json:"current_used"`
+	LastResetAt    int64  `json:"last_reset_at"`
+	NextResetAt    int64  `json:"next_reset_at"`
+	SuspendedAt    int64  `json:"suspended_at"`
+	Status         string `json:"status"`
 }
 
 type RouteRule struct {

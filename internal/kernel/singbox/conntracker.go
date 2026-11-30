@@ -30,11 +30,15 @@ var ipPool = sync.Pool{
 // ─── Per-user statistics ────────────────────────────────────────────────────
 
 // userStats holds per-user traffic counters and alive IP tracking.
-// Traffic counters are lock-free atomics (read on every packet).
+// Packet counters use atomics under a per-user retirement barrier.
 // IP tracking uses a lightweight mutex (only touched at connect/disconnect).
 type userStats struct {
 	upload   atomic.Int64
 	download atomic.Int64
+
+	counterMu sync.RWMutex
+	retired   bool
+	refs      int // auth streams, protected by usersMu
 
 	admissionMu sync.Mutex
 	mu          sync.RWMutex   // RWMutex for concurrent reads
@@ -135,12 +139,14 @@ type ConnTracker struct {
 	access     *access.Collector
 	usersMu    sync.RWMutex
 	users      map[int]*userStats  // auth ID -> byte counters
+	trafficGap map[int][2]int64    // final values awaiting an absent snapshot
 	authUUID   map[int]string      // auth ID -> UUID for numeric Naive usernames
 	accountIDs map[int]int         // auth ID -> real account ID
 	accounts   map[int]*userStats  // account ID -> shared IP references
 	uuidMap    map[string]int      // UUID → userID (for lookup in RoutedConnection)
 	connMap    map[string]net.Conn // connID → conn (only for force-close support)
 	connPeak   int                 // highest occupancy since the last index rebuild
+	packetMap  map[string]*trackedPacketConn
 
 	idCounter atomic.Int64
 
@@ -167,10 +173,12 @@ func NewConnTracker(_ int) *ConnTracker {
 	return &ConnTracker{
 		access:        access.NewCollector(access.Config{}),
 		users:         make(map[int]*userStats),
+		trafficGap:    make(map[int][2]int64),
 		uuidMap:       make(map[string]int),
 		accountIDs:    make(map[int]int),
 		accounts:      make(map[int]*userStats),
 		connMap:       make(map[string]net.Conn),
+		packetMap:     make(map[string]*trackedPacketConn),
 		globalDevices: make(map[int]map[string]bool),
 	}
 }
@@ -194,7 +202,13 @@ func (t *ConnTracker) SetDeviceLimitFunc(fn func(uuid string) (int, bool)) {
 // their stats until their connections drain.
 func (t *ConnTracker) SetUserMap(m map[string]int, billing ...map[int]int) {
 	t.usersMu.Lock()
-	t.uuidMap = m
+	// Publish the admission barrier before collecting old streams. Close outside
+	// usersMu: Close removes its own index entry. Counters survive revocation.
+	next := make(map[string]int, len(m))
+	for uuid, uid := range m {
+		next[uuid] = uid
+	}
+	t.uuidMap = next
 	t.authUUID = make(map[int]string, len(m))
 	for uuid, uid := range m {
 		t.authUUID[uid] = uuid
@@ -216,7 +230,21 @@ func (t *ConnTracker) SetUserMap(m map[string]int, billing ...map[int]int) {
 			}
 		}
 	}
+	var revoked []io.Closer
+	for _, conn := range t.connMap {
+		if c, ok := conn.(*trackedConn); ok && (next[c.uuid] != c.userID) {
+			revoked = append(revoked, c)
+		}
+	}
+	for _, c := range t.packetMap {
+		if next[c.uuid] != c.userID {
+			revoked = append(revoked, c)
+		}
+	}
 	t.usersMu.Unlock()
+	for _, conn := range revoked {
+		_ = conn.Close()
+	}
 }
 
 // UpdateGlobalDevices syncs global device state from panel.
@@ -256,7 +284,7 @@ func (t *ConnTracker) RoutedConnection(
 	uuid := metadata.User
 	sourceIP := metadata.Source.Addr.String()
 
-	t.usersMu.RLock()
+	t.usersMu.Lock()
 	uid := t.uuidMap[uuid]
 	// Naive retains its numeric username while limits resolve the original UUID.
 	if uid == 0 {
@@ -267,9 +295,9 @@ func (t *ConnTracker) RoutedConnection(
 	us := t.users[uid]
 	accountID := t.accountIDs[uid]
 	account := t.accounts[accountID]
-	t.usersMu.RUnlock()
 
-	if t.admitAccount(account, accountID, uuid, sourceIP) {
+	if uid == 0 || account == nil || t.admitAccount(account, accountID, uuid, sourceIP) {
+		t.usersMu.Unlock()
 		conn.Close()
 		return conn
 	}
@@ -288,12 +316,14 @@ func (t *ConnTracker) RoutedConnection(
 		us:         us,
 		account:    account,
 		userID:     uid,
+		uuid:       uuid,
+		accountID:  accountID,
 		connID:     connID,
 		sourceIP:   sourceIP,
 		limiter:    lim,
 		ctx:        ctx,
 	}
-	t.usersMu.Lock()
+	us.refs++
 	t.connMap[connID] = tracked
 	if size := len(t.connMap); size > t.connPeak {
 		t.connPeak = size
@@ -302,10 +332,7 @@ func (t *ConnTracker) RoutedConnection(
 	return tracked
 }
 
-// RoutedPacketConnection wraps UDP with per-user counting (UDP not in connMap).
-// Note: UDP connections are NOT stored in connMap because connMap is typed as
-// map[string]net.Conn, but PacketConn is a different interface. Force-close
-// for UDP connections is handled directly via trackedPacketConn.Close().
+// RoutedPacketConnection shares the admission barrier and close index with TCP.
 func (t *ConnTracker) RoutedPacketConnection(
 	ctx context.Context, conn N.PacketConn,
 	metadata adapter.InboundContext,
@@ -314,7 +341,7 @@ func (t *ConnTracker) RoutedPacketConnection(
 	uuid := metadata.User
 	sourceIP := metadata.Source.Addr.String()
 
-	t.usersMu.RLock()
+	t.usersMu.Lock()
 	uid := t.uuidMap[uuid]
 	// Naive retains its numeric username while limits resolve the original UUID.
 	if uid == 0 {
@@ -325,9 +352,9 @@ func (t *ConnTracker) RoutedPacketConnection(
 	us := t.users[uid]
 	accountID := t.accountIDs[uid]
 	account := t.accounts[accountID]
-	t.usersMu.RUnlock()
 
-	if t.admitAccount(account, accountID, uuid, sourceIP) {
+	if uid == 0 || account == nil || t.admitAccount(account, accountID, uuid, sourceIP) {
+		t.usersMu.Unlock()
 		conn.Close()
 		return conn
 	}
@@ -339,18 +366,24 @@ func (t *ConnTracker) RoutedPacketConnection(
 		lim = (*slf)(uuid)
 	}
 
-	return &trackedPacketConn{
+	tracked := &trackedPacketConn{
 		PacketConn: conn,
 		accessFlow: t.access.NewFlow(uid, access.Target{Network: "udp"}),
 		tracker:    t,
 		us:         us,
 		account:    account,
 		userID:     uid,
+		uuid:       uuid,
+		accountID:  accountID,
 		connID:     connID,
 		sourceIP:   sourceIP,
 		limiter:    lim,
 		ctx:        ctx,
 	}
+	us.refs++
+	t.packetMap[connID] = tracked
+	t.usersMu.Unlock()
+	return tracked
 }
 
 // admitAccount serializes the check and registration across all aliases.
@@ -478,16 +511,39 @@ func formatInt36(n int64) string {
 // GetUserTraffic returns per-user cumulative traffic and alive IPs.
 // This is O(users), not O(connections).
 func (t *ConnTracker) GetUserTraffic() (traffic map[int][2]int64, aliveIPs map[int]map[string]bool, connCount int) {
-	t.usersMu.RLock()
+	t.usersMu.Lock()
+	gap := t.trafficGap
+	t.trafficGap = make(map[int][2]int64)
 	traffic = make(map[int][2]int64, min(len(t.users), int(t.lastTrafficUsers.Load())))
 	aliveIPs = make(map[int]map[string]bool, min(len(t.users), int(t.lastOnlineUsers.Load())))
 	for uid, us := range t.users {
+		us.counterMu.Lock()
 		up := us.upload.Load()
 		down := us.download.Load()
+		if previous, pending := gap[uid]; pending && (up > 0 || down > 0) {
+			// A re-add or tail before the absent snapshot continues the old
+			// epoch. In particular, a final shutdown sample must not defer bytes.
+			up = us.upload.Add(previous[0])
+			down = us.download.Add(previous[1])
+		}
 		if up > 0 || down > 0 {
 			traffic[uid] = [2]int64{up, down}
 		}
-
+		// Publish the final cumulative value first. Its offset survives only
+		// until the next sample: merge new bytes, or omit an idle ID to reset
+		// Tracker's baseline before a fresh epoch becomes visible.
+		if _, admitted := t.authUUID[uid]; !admitted && us.refs == 0 {
+			us.retired = true
+			delete(t.users, uid)
+			if up > 0 || down > 0 {
+				t.trafficGap[uid] = [2]int64{up, down}
+			}
+		}
+		us.counterMu.Unlock()
+	}
+	configuredAccounts := make(map[int]bool, len(t.accountIDs))
+	for _, id := range t.accountIDs {
+		configuredAccounts[id] = true
 	}
 	for uid, us := range t.accounts {
 		ips := us.aliveIPList()
@@ -497,19 +553,56 @@ func (t *ConnTracker) GetUserTraffic() (traffic map[int][2]int64, aliveIPs map[i
 
 		us.mu.Lock()
 		connCount += us.connCount
+		if us.connCount == 0 && !configuredAccounts[uid] {
+			delete(t.accounts, uid)
+		}
 		us.mu.Unlock()
 	}
 	t.lastTrafficUsers.Store(int64(len(traffic)))
 	t.lastOnlineUsers.Store(int64(len(aliveIPs)))
-	t.usersMu.RUnlock()
+	t.usersMu.Unlock()
 	return
+}
+
+// countTraffic transfers late callbacks from retired streams to the current
+// epoch. Only callbacks holding the old stream retain the old stats object;
+// periodic sampling never scans historical objects.
+func (t *ConnTracker) countTraffic(us *userStats, uid int, n int64, upload bool) {
+	us.counterMu.RLock()
+	if us.retired {
+		us.counterMu.RUnlock()
+		t.usersMu.Lock()
+		current := t.users[uid]
+		if current == nil {
+			current = &userStats{}
+			t.users[uid] = current
+		}
+		if upload {
+			current.upload.Add(n)
+		} else {
+			current.download.Add(n)
+		}
+		t.usersMu.Unlock()
+		return
+	}
+	if upload {
+		us.upload.Add(n)
+	} else {
+		us.download.Add(n)
+	}
+	us.counterMu.RUnlock()
 }
 
 // CloseByID force-closes a connection by its ID.
 func (t *ConnTracker) CloseByID(id string) bool {
 	t.usersMu.RLock()
 	conn, ok := t.connMap[id]
+	packet := t.packetMap[id]
 	t.usersMu.RUnlock()
+	if packet != nil {
+		_ = packet.Close()
+		return true
+	}
 	if !ok {
 		return false
 	}
@@ -522,14 +615,30 @@ func (t *ConnTracker) CloseByID(id string) bool {
 // CloseByUUID force-closes ALL connections for a given user UUID.
 func (t *ConnTracker) CloseByUUID(uuid string) int {
 	t.usersMu.RLock()
-	uid, ok := t.uuidMap[uuid]
-	accountID := t.accountIDs[uid]
-	var conns []net.Conn
-	if ok {
-		for _, conn := range t.connMap {
-			if c, tracked := conn.(*trackedConn); tracked && (c.userID == uid || (uid == accountID && c.account == t.accounts[accountID])) {
-				conns = append(conns, conn)
-			}
+	var conns []io.Closer
+	accountID := 0
+	if uid := t.uuidMap[uuid]; uid > 0 && uid == t.accountIDs[uid] {
+		accountID = uid
+	}
+	// Identity is stored on each stream, independent of the current auth map.
+	for _, conn := range t.connMap {
+		if c, ok := conn.(*trackedConn); ok && c.uuid == uuid && c.userID == c.accountID {
+			accountID = c.accountID
+		}
+	}
+	for _, c := range t.packetMap {
+		if c.uuid == uuid && c.userID == c.accountID {
+			accountID = c.accountID
+		}
+	}
+	for _, conn := range t.connMap {
+		if c, ok := conn.(*trackedConn); ok && (c.uuid == uuid || (accountID > 0 && c.accountID == accountID)) {
+			conns = append(conns, c)
+		}
+	}
+	for _, c := range t.packetMap {
+		if c.uuid == uuid || (accountID > 0 && c.accountID == accountID) {
+			conns = append(conns, c)
 		}
 	}
 	t.usersMu.RUnlock()
@@ -555,7 +664,14 @@ func (t *ConnTracker) ActiveCount() int {
 // removeConnRef removes the connection reference from connMap on close.
 func (t *ConnTracker) removeConnRef(connID string) {
 	t.usersMu.Lock()
+	if c, ok := t.connMap[connID].(*trackedConn); ok && c.us != nil {
+		c.us.refs--
+	}
+	if c := t.packetMap[connID]; c != nil && c.us != nil {
+		c.us.refs--
+	}
 	delete(t.connMap, connID)
+	delete(t.packetMap, connID)
 	// Map deletion does not release peak capacity. Rebuild only after a fourfold
 	// drop, keeping small tables to avoid reallocating on every short connection.
 	if t.connPeak >= 256 && len(t.connMap) < t.connPeak/4 {
@@ -651,6 +767,8 @@ type trackedConn struct {
 	account    *userStats
 	us         *userStats // auth identity byte counters
 	userID     int        // auth ID for connection closure
+	uuid       string
+	accountID  int
 	connID     string
 	sourceIP   string
 	limiter    *rate.Limiter
@@ -668,7 +786,7 @@ func (c *trackedConn) Read(b []byte) (int, error) {
 	if n > 0 {
 		c.accessFlow.Add(int64(n), 0)
 		if c.us != nil {
-			c.us.upload.Add(int64(n)) // 从入站读取 = 用户上传
+			c.tracker.countTraffic(c.us, c.userID, int64(n), true) // 从入站读取 = 用户上传
 		}
 		if c.limiter != nil {
 			// Non-blocking rate limiting
@@ -719,7 +837,7 @@ func (c *trackedConn) Write(b []byte) (int, error) {
 		c.accessFlow.Add(0, int64(n))
 	}
 	if n > 0 && c.us != nil {
-		c.us.download.Add(int64(n)) // 向入站写入 = 用户下载
+		c.tracker.countTraffic(c.us, c.userID, int64(n), false) // 向入站写入 = 用户下载
 	}
 	return n, err
 }
@@ -745,10 +863,10 @@ func (c *trackedConn) makeCountFunc(counter *atomic.Int64, upload bool) N.CountF
 		}
 	}
 	if c.limiter == nil {
-		return func(n int64) { counter.Add(n); countAccess(n) }
+		return func(n int64) { c.tracker.countTraffic(c.us, c.userID, n, upload); countAccess(n) }
 	}
 	return func(n int64) {
-		counter.Add(n)
+		c.tracker.countTraffic(c.us, c.userID, n, upload)
 		countAccess(n)
 		// Non-blocking rate limiting with context cancellation
 		if !c.limiter.AllowN(time.Now(), int(n)) {
@@ -794,6 +912,8 @@ type trackedPacketConn struct {
 	account    *userStats
 	us         *userStats
 	userID     int
+	uuid       string
+	accountID  int
 	connID     string
 	sourceIP   string
 	limiter    *rate.Limiter
@@ -807,7 +927,7 @@ func (c *trackedPacketConn) ReadPacket(buffer *buf.Buffer) (singM.Socksaddr, err
 		n := int64(buffer.Len())
 		c.accessFlow.AddTo(packetAccessTarget(dest), n, 0)
 		if c.us != nil {
-			c.us.upload.Add(n) // 从入站读取 = 用户上传
+			c.tracker.countTraffic(c.us, c.userID, n, true) // 从入站读取 = 用户上传
 		}
 		if c.limiter != nil {
 			// Non-blocking rate limiting with context cancellation
@@ -856,7 +976,7 @@ func (c *trackedPacketConn) WritePacket(buffer *buf.Buffer, dest singM.Socksaddr
 		c.accessFlow.AddTo(packetAccessTarget(dest), 0, n)
 	}
 	if err == nil && c.us != nil {
-		c.us.download.Add(n) // 向入站写入 = 用户下载
+		c.tracker.countTraffic(c.us, c.userID, n, false) // 向入站写入 = 用户下载
 	}
 	return err
 }
@@ -881,10 +1001,10 @@ func (c *trackedPacketConn) makeCountFunc(counter *atomic.Int64, upload bool) N.
 		}
 	}
 	if c.limiter == nil {
-		return func(n int64) { counter.Add(n); countAccess(n) }
+		return func(n int64) { c.tracker.countTraffic(c.us, c.userID, n, upload); countAccess(n) }
 	}
 	return func(n int64) {
-		counter.Add(n)
+		c.tracker.countTraffic(c.us, c.userID, n, upload)
 		countAccess(n)
 		// Non-blocking rate limiting with context cancellation
 		if !c.limiter.AllowN(time.Now(), int(n)) {

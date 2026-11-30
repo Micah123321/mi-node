@@ -83,16 +83,17 @@ type BrutalConfig struct {
 }
 
 type TrafficLimitSpec struct {
-	Enabled     bool
-	Limit       int64
-	ResetDay    int
-	ResetTime   string
-	Timezone    string
-	CurrentUsed int64
-	LastResetAt int64
-	NextResetAt int64
-	SuspendedAt int64
-	Status      string
+	AccountingMode string
+	Enabled        bool
+	Limit          int64
+	ResetDay       int
+	ResetTime      string
+	Timezone       string
+	CurrentUsed    int64
+	LastResetAt    int64
+	NextResetAt    int64
+	SuspendedAt    int64
+	Status         string
 }
 
 type UserSpec struct {

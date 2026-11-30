@@ -115,8 +115,10 @@ func (t *Tracker) Process(
 		}
 	}
 
-	// Successful kernel snapshots are complete; absent counters no longer have a
-	// baseline. Pending bytes remain independent until acknowledged by reporting.
+	// Successful kernel snapshots are complete. Kernels publish a drained user's
+	// final cumulative value before an absent snapshot. A re-add or late write
+	// before that absence continues the prior cumulative epoch instead. Drop only
+	// the baseline, keeping pending reports independent of the next epoch.
 	if missing > 0 && !rebuild {
 		for uid := range t.lastSeen {
 			if _, present := cumTraffic[uid]; !present {

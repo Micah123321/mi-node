@@ -16,7 +16,6 @@ import (
 	"github.com/sagernet/sing-box/include"
 	singLog "github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
-	"github.com/sagernet/sing/common/auth"
 	singJSON "github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/service"
 	"golang.org/x/time/rate"
@@ -33,8 +32,8 @@ const drainTimeout = 5 * time.Second
 
 // SingBox implements kernel.Kernel by embedding sing-box as a Go library.
 //
-// User operations prefer sing-box's native UpdatableInbound interface.
-// Inbounds without that interface are recreated so credentials take effect.
+// User operations recreate inbounds with immutable authentication snapshots.
+// The pinned dependency does not synchronize native user updates with readers.
 type SingBox struct {
 	cfg config.KernelConfig
 
@@ -432,7 +431,7 @@ func (s *SingBox) ClearGlobalDevices() {
 
 // ─── User management ─────────────────────────────────────────────────────
 
-// AddUsers updates running inbounds, recreating those without native user updates.
+// AddUsers recreates running inbounds when credentials change.
 func (s *SingBox) AddUsers(users []model.UserSpec) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -468,7 +467,7 @@ func (s *SingBox) AddUsers(users []model.UserSpec) (int, error) {
 	return added, nil
 }
 
-// RemoveUsers updates running inbounds, recreating those without native user updates.
+// RemoveUsers recreates running inbounds with the remaining credentials.
 func (s *SingBox) RemoveUsers(users []model.UserSpec) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -501,7 +500,7 @@ func (s *SingBox) RemoveUsers(users []model.UserSpec) (int, error) {
 	return removed, nil
 }
 
-// UpdateUsers replaces the user set, recreating inbounds without native user updates.
+// UpdateUsers replaces the user set, recreating inbounds when credentials change.
 func (s *SingBox) UpdateUsers(users []model.UserSpec) (added, removed int, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -529,7 +528,7 @@ func (s *SingBox) UpdateUsers(users []model.UserSpec) (added, removed int, err e
 	return
 }
 
-// reloadInboundsLocked hot-swaps inbound users using UpdatableInbound.
+// reloadInboundsLocked replaces listeners without mutating live authentication state.
 // Must be called with s.mu held.
 func (s *SingBox) reloadInboundsLocked(users []model.UserSpec) error {
 	if err := kernel.ValidateShadowsocks2022Credentials(s.nodeConfig, users); err != nil {
@@ -561,58 +560,11 @@ func (s *SingBox) reloadInboundsLocked(users []model.UserSpec) error {
 
 	for _, inb := range opts.Inbounds {
 		tag := inb.Tag
-		if existing, ok := im.Get(tag); ok && existing.Type() == inb.Type {
-			// Mieru and other non-updatable inbounds must reach the recreation fallback.
-			err := fmt.Errorf("inbound %s does not support user updates", inb.Type)
-			switch v := existing.(type) {
-			case adapter.UpdatableInbound[option.VMessUser]:
-				if opts, ok := inb.Options.(*option.VMessInboundOptions); ok {
-					err = v.UpdateUsers(opts.Users)
-				}
-			case adapter.UpdatableInbound[option.VLESSUser]:
-				if opts, ok := inb.Options.(*option.VLESSInboundOptions); ok {
-					err = v.UpdateUsers(opts.Users)
-				}
-			case adapter.UpdatableInbound[option.TrojanUser]:
-				if opts, ok := inb.Options.(*option.TrojanInboundOptions); ok {
-					err = v.UpdateUsers(opts.Users)
-				}
-			case adapter.UpdatableInbound[option.Hysteria2User]:
-				if opts, ok := inb.Options.(*option.Hysteria2InboundOptions); ok {
-					err = v.UpdateUsers(opts.Users)
-				}
-			case adapter.UpdatableShadowsocksInbound:
-				if opts, ok := inb.Options.(*option.ShadowsocksInboundOptions); ok {
-					err = v.UpdateUsersByOptions(opts.Users)
-				}
-			case adapter.UpdatableInbound[option.TUICUser]:
-				if opts, ok := inb.Options.(*option.TUICInboundOptions); ok {
-					err = v.UpdateUsers(opts.Users)
-				}
-			case adapter.UpdatableInbound[option.AnyTLSUser]:
-				if opts, ok := inb.Options.(*option.AnyTLSInboundOptions); ok {
-					err = v.UpdateUsers(opts.Users)
-				}
-			case adapter.UpdatableInbound[option.MieruUser]:
-				if opts, ok := inb.Options.(*option.MieruInboundOptions); ok {
-					err = v.UpdateUsers(opts.Users)
-				}
-			case adapter.UpdatableInbound[auth.User]:
-				switch opts := inb.Options.(type) {
-				case *option.NaiveInboundOptions:
-					err = v.UpdateUsers(opts.Users)
-				case *option.SocksInboundOptions:
-					err = v.UpdateUsers(opts.Users)
-				case *option.HTTPMixedInboundOptions:
-					err = v.UpdateUsers(opts.Users)
-				}
-			}
-			if err == nil {
-				continue
-			}
-			nlog.Core().Warn("incremental update failed, recreating inbound", "tag", tag, "error", err)
-		}
-
+		// The pinned sing-box fork's UpdateUsers implementations replace auth maps,
+		// pointers and index-to-name slices without synchronizing protocol readers.
+		// Keep each inbound's authentication snapshot immutable, including for
+		// sessions still draining after its listener closes. Reusing an old index
+		// with a new user slice could otherwise charge or admit the wrong user.
 		_ = im.Remove(tag)
 		if err := waitForMieruPortRelease(s.ctx, inb); err != nil {
 			return err

@@ -3,6 +3,7 @@ package controlplane
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 
 	"github.com/micah123321/mi-node/internal/config"
 	"github.com/micah123321/mi-node/internal/gfwcheck"
@@ -19,6 +20,7 @@ type MachinePanelControlPlane struct {
 	client *panel.Client
 	kcfg   config.KernelConfig
 	push   PushClient // virtual push client from WS mux (may be nil)
+	resync atomic.Bool
 
 	registerFn func(statuses chan<- StatusChange) *NodeMailbox
 }
@@ -96,7 +98,20 @@ func (p *MachinePanelControlPlane) Initial(
 	return bootstrap, nil
 }
 
+// RequestResync forces the next serialized poll to fetch a full authoritative snapshot.
+func (p *MachinePanelControlPlane) RequestResync() { p.resync.Store(true) }
+
 func (p *MachinePanelControlPlane) Poll(ctx context.Context) (Snapshot, error) {
+	complete := false
+	defer func() {
+		if !complete {
+			p.resync.Store(true)
+		}
+	}()
+	if p.resync.Swap(false) {
+		p.client.ResetConfigETag()
+		p.client.ResetUserETag()
+	}
 	configSnapshot, err := p.client.GetConfig()
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("machine poll config: %w", err)
@@ -114,6 +129,7 @@ func (p *MachinePanelControlPlane) Poll(ctx context.Context) (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("machine poll normalize: %w", err)
 	}
+	complete = true
 	return Snapshot{Config: nodeSpec, Users: model.UserSpecsFromPanel(users)}, nil
 }
 
