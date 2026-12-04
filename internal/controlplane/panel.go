@@ -9,6 +9,7 @@ import (
 	"github.com/micah123321/mi-node/internal/config"
 	"github.com/micah123321/mi-node/internal/gfwcheck"
 	"github.com/micah123321/mi-node/internal/model"
+	"github.com/micah123321/mi-node/internal/monitor"
 	"github.com/micah123321/mi-node/internal/nlog"
 	"github.com/micah123321/mi-node/internal/panel"
 )
@@ -35,6 +36,11 @@ func NewPanelControlPlane(panelCfg config.PanelConfig, wsCfg config.WSConfig, kc
 }
 
 func (p *PanelControlPlane) CheckNode(ctx context.Context) error { return p.client.CheckNode(ctx) }
+
+func (p *PanelControlPlane) HostStatusEnabled() bool { return p.client.HostStatusEnabled() }
+func (p *PanelControlPlane) ReportHostStatus(ctx context.Context, sample *monitor.HostStatusSample) (int, error) {
+	return p.client.ReportHostStatus(ctx, sample)
+}
 
 func (p *PanelControlPlane) SupportsPolling() bool       { return true }
 func (p *PanelControlPlane) SupportsDiscovery() bool     { return true }

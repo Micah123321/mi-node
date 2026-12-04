@@ -50,29 +50,31 @@ type instanceRow struct {
 }
 
 type fileRootConfig struct {
-	Log       *fileLogConfig     `yaml:"log,omitempty"`
-	Kernel    *fileKernelConfig  `yaml:"kernel,omitempty"`
-	Node      *fileNodeConfig    `yaml:"node,omitempty"`
-	WS        *config.WSConfig   `yaml:"ws,omitempty"`
-	Runtime   *fileRuntimeConfig `yaml:"runtime,omitempty"`
-	Cert      *config.CertConfig `yaml:"cert,omitempty"`
-	Instances []fileInstance     `yaml:"instances,omitempty"`
+	Log        *fileLogConfig           `yaml:"log,omitempty"`
+	Kernel     *fileKernelConfig        `yaml:"kernel,omitempty"`
+	Node       *fileNodeConfig          `yaml:"node,omitempty"`
+	WS         *config.WSConfig         `yaml:"ws,omitempty"`
+	Runtime    *fileRuntimeConfig       `yaml:"runtime,omitempty"`
+	Cert       *config.CertConfig       `yaml:"cert,omitempty"`
+	HostStatus *config.HostStatusConfig `yaml:"host_status,omitempty"`
+	Instances  []fileInstance           `yaml:"instances,omitempty"`
 }
 
 type fileInstance struct {
-	ID         string             `yaml:"id,omitempty"`
-	Panel      filePanelConfig    `yaml:"panel"`
-	Node       *fileNodeConfig    `yaml:"node,omitempty"`
-	Kernel     fileKernelConfig   `yaml:"kernel"`
-	Log        fileLogConfig      `yaml:"log"`
-	Runtime    *fileRuntimeConfig `yaml:"runtime,omitempty"`
-	HealthPort int                `yaml:"health_port,omitempty"`
-	DebugPort  int                `yaml:"debug_port,omitempty"`
-	Machine    *fileMachineConfig `yaml:"machine,omitempty"`
-	Standalone map[string]any     `yaml:"standalone,omitempty"`
-	Cert       *config.CertConfig `yaml:"cert,omitempty"`
-	WS         *config.WSConfig   `yaml:"ws,omitempty"`
-	Nodes      []config.NodeEntry `yaml:"nodes,omitempty"`
+	ID         string                   `yaml:"id,omitempty"`
+	Panel      filePanelConfig          `yaml:"panel"`
+	Node       *fileNodeConfig          `yaml:"node,omitempty"`
+	Kernel     fileKernelConfig         `yaml:"kernel"`
+	Log        fileLogConfig            `yaml:"log"`
+	Runtime    *fileRuntimeConfig       `yaml:"runtime,omitempty"`
+	HealthPort int                      `yaml:"health_port,omitempty"`
+	DebugPort  int                      `yaml:"debug_port,omitempty"`
+	Machine    *fileMachineConfig       `yaml:"machine,omitempty"`
+	Standalone map[string]any           `yaml:"standalone,omitempty"`
+	Cert       *config.CertConfig       `yaml:"cert,omitempty"`
+	WS         *config.WSConfig         `yaml:"ws,omitempty"`
+	Nodes      []config.NodeEntry       `yaml:"nodes,omitempty"`
+	HostStatus *config.HostStatusConfig `yaml:"host_status,omitempty"`
 }
 
 type filePanelConfig struct {
@@ -83,8 +85,10 @@ type filePanelConfig struct {
 }
 
 type fileMachineConfig struct {
-	MachineID int    `yaml:"machine_id"`
-	TokenEnv  string `yaml:"token_env,omitempty"`
+	MachineID         int      `yaml:"machine_id"`
+	TokenEnv          string   `yaml:"token_env,omitempty"`
+	TrafficHostProc   string   `yaml:"traffic_host_proc,omitempty"`
+	TrafficInterfaces []string `yaml:"traffic_interfaces,omitempty"`
 }
 
 type fileNodeConfig struct {
@@ -774,6 +778,7 @@ func writeRootConfig(path string, root *config.RootConfig) error {
 
 	// Preserve top-level shared settings so instances can inherit them.
 	p := &root.Config
+	out.HostStatus = hostStatusConfigPtr(p.HostStatus)
 	if p.Log.Level != "" || p.Log.Output != "" {
 		out.Log = &fileLogConfig{Level: p.Log.Level, Output: p.Log.Output}
 	}
@@ -800,7 +805,8 @@ func writeRootConfig(path string, root *config.RootConfig) error {
 
 	for _, inst := range instances {
 		fi := fileInstance{
-			ID: inst.InstanceID,
+			ID:         inst.InstanceID,
+			HostStatus: hostStatusConfigPtr(inst.HostStatus),
 			Panel: filePanelConfig{
 				URL:      inst.Panel.URL,
 				TokenEnv: inst.Panel.TokenEnv,
@@ -840,8 +846,10 @@ func writeRootConfig(path string, root *config.RootConfig) error {
 		}
 		if inst.IsMachineMode() && inst.Machine != nil {
 			fi.Machine = &fileMachineConfig{
-				MachineID: inst.Machine.MachineID,
-				TokenEnv:  inst.Machine.TokenEnv,
+				MachineID:         inst.Machine.MachineID,
+				TokenEnv:          inst.Machine.TokenEnv,
+				TrafficHostProc:   inst.Machine.TrafficHostProc,
+				TrafficInterfaces: inst.Machine.TrafficInterfaces,
 			}
 			fi.Panel.NodeID = 0
 			fi.Panel.NodeType = ""
@@ -862,6 +870,13 @@ func writeRootConfig(path string, root *config.RootConfig) error {
 		return fmt.Errorf("marshal config: %w", err)
 	}
 	return os.WriteFile(path, data, 0o600)
+}
+
+func hostStatusConfigPtr(value config.HostStatusConfig) *config.HostStatusConfig {
+	if value.Enabled == nil && value.ProcPath == "" && value.MachineIDPath == "" && value.Interfaces == nil {
+		return nil
+	}
+	return &value
 }
 
 func egressConfigPtr(egress config.EgressConfig) *config.EgressConfig {
@@ -1403,6 +1418,11 @@ func runConfigInit(args []string) error {
 	replaced := false
 	for i, existing := range instances {
 		if existing.InstanceID == instanceID {
+			inst.HostStatus = existing.HostStatus
+			if inst.Machine != nil && existing.Machine != nil {
+				inst.Machine.TrafficHostProc = existing.Machine.TrafficHostProc
+				inst.Machine.TrafficInterfaces = existing.Machine.TrafficInterfaces
+			}
 			instances[i] = inst
 			replaced = true
 			break

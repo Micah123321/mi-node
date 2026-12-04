@@ -44,7 +44,34 @@ type Config struct {
 	// bound to this machine on the panel. Nodes are discovered dynamically
 	// via GET /api/v2/server/machine/nodes. When set, Panel.NodeID, Nodes
 	// and Panel.Token are ignored; the machine token is used instead.
-	Machine *MachineConfig `yaml:"machine,omitempty"`
+	Machine    *MachineConfig   `yaml:"machine,omitempty"`
+	HostStatus HostStatusConfig `yaml:"host_status,omitempty"`
+}
+
+// HostStatusConfig controls independent host telemetry in node mode.
+// A nil Enabled defaults to enabled; machine mode keeps its existing reporter.
+type HostStatusConfig struct {
+	Enabled       *bool    `yaml:"enabled,omitempty"`
+	ProcPath      string   `yaml:"proc_path,omitempty"`
+	MachineIDPath string   `yaml:"machine_id_path,omitempty"`
+	Interfaces    []string `yaml:"interfaces,omitempty"`
+}
+
+func (h HostStatusConfig) IsEnabled() bool { return h.Enabled == nil || *h.Enabled }
+
+// Preserve explicit [] as an override of inherited interface selection.
+func (h HostStatusConfig) MarshalYAML() (interface{}, error) {
+	type wire struct {
+		Enabled       *bool     `yaml:"enabled,omitempty"`
+		ProcPath      string    `yaml:"proc_path,omitempty"`
+		MachineIDPath string    `yaml:"machine_id_path,omitempty"`
+		Interfaces    *[]string `yaml:"interfaces,omitempty"`
+	}
+	out := wire{Enabled: h.Enabled, ProcPath: h.ProcPath, MachineIDPath: h.MachineIDPath}
+	if h.Interfaces != nil {
+		out.Interfaces = &h.Interfaces
+	}
+	return out, nil
 }
 
 // MachineConfig identifies this process as a panel-managed machine that
@@ -53,6 +80,11 @@ type MachineConfig struct {
 	MachineID int    `yaml:"machine_id"`
 	Token     string `yaml:"token"`
 	TokenEnv  string `yaml:"token_env,omitempty"`
+	// TrafficHostProc opts into counters from the host procfs (native: /proc;
+	// container: a read-only bind mount of the host /proc). Empty disables them.
+	TrafficHostProc string `yaml:"traffic_host_proc,omitempty"`
+	// TrafficInterfaces selects exact names; empty uses the monitor exclusions.
+	TrafficInterfaces []string `yaml:"traffic_interfaces,omitempty"`
 }
 
 // NodeEntry describes a single node in multi-node mode.
@@ -470,6 +502,18 @@ func (c *Config) resolveEnvRefs() {
 // Fields that must be unique per instance (config_dir, cert_dir, instance_id)
 // are intentionally excluded.
 func (c *Config) inheritFrom(parent *Config) {
+	if c.HostStatus.Enabled == nil {
+		c.HostStatus.Enabled = parent.HostStatus.Enabled
+	}
+	if c.HostStatus.ProcPath == "" {
+		c.HostStatus.ProcPath = parent.HostStatus.ProcPath
+	}
+	if c.HostStatus.MachineIDPath == "" {
+		c.HostStatus.MachineIDPath = parent.HostStatus.MachineIDPath
+	}
+	if c.HostStatus.Interfaces == nil {
+		c.HostStatus.Interfaces = parent.HostStatus.Interfaces
+	}
 	// Log
 	if c.Log.Level == "" {
 		c.Log.Level = parent.Log.Level

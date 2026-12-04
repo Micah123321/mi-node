@@ -39,9 +39,10 @@ type Client struct {
 	configETag string
 	userETag   string
 
-	discoveryOnce sync.Once
-	apiSuccess    atomic.Uint64
-	apiFailure    atomic.Uint64
+	discoveryOnce     sync.Once
+	apiSuccess        atomic.Uint64
+	apiFailure        atomic.Uint64
+	hostStatusEnabled atomic.Bool
 }
 
 // NewClient creates a new panel API client.
@@ -88,6 +89,7 @@ func (c *Client) ResetUserETag() { c.userETag = "" }
 
 // Handshake calls the new v2 API to get WS config + initial data in one shot.
 func (c *Client) Handshake() (*HandshakeResponse, error) {
+	c.hostStatusEnabled.Store(false)
 	resp, err := c.doRequest("POST", "/api/v2/server/handshake", nil, "")
 	if err != nil {
 		return nil, fmt.Errorf("handshake: %w", err)
@@ -103,6 +105,7 @@ func (c *Client) Handshake() (*HandshakeResponse, error) {
 	if err := json.NewDecoder(resp.Body).Decode(&hs); err != nil {
 		return nil, fmt.Errorf("decode handshake: %w", err)
 	}
+	c.hostStatusEnabled.Store(hs.HostStatus.Enabled && c.machineID == 0)
 	if processInventory.Load() != nil {
 		c.discoveryOnce.Do(func() {
 			go func() {
@@ -399,17 +402,38 @@ func (c *Client) GetMachineNodes() (*MachineNodesResponse, error) {
 	return &out, nil
 }
 
+// MachineTrafficCounters carries raw host counters without losing integer precision.
+type MachineTrafficCounters struct {
+	SampledAt  int64                      `json:"sampled_at"`
+	BootID     string                     `json:"boot_id"`
+	Interfaces []MachineInterfaceCounters `json:"interfaces"`
+}
+
+type MachineInterfaceCounters struct {
+	Name    string `json:"name"`
+	RXBytes uint64 `json:"rx_bytes"`
+	TXBytes uint64 `json:"tx_bytes"`
+}
+
 // ReportMachineStatus sends machine-level load metrics to the panel.
+// An optional counter sample is independent of the speed baseline.
 // netIn/netOut are bytes/sec; negative values mean "unavailable" (first sample).
-func (c *Client) ReportMachineStatus(cpu float64, mem, swap, disk [2]uint64, netIn, netOut float64) error {
+func (c *Client) ReportMachineStatus(cpu float64, mem, swap, disk [2]uint64, netIn, netOut float64, counters ...*MachineTrafficCounters) error {
 	payload := map[string]interface{}{
 		"cpu":  cpu,
 		"mem":  map[string]interface{}{"total": mem[0], "used": mem[1]},
 		"swap": map[string]interface{}{"total": swap[0], "used": swap[1]},
 		"disk": map[string]interface{}{"total": disk[0], "used": disk[1]},
 	}
+	network := make(map[string]interface{})
 	if netIn >= 0 && netOut >= 0 {
-		payload["net"] = map[string]interface{}{"in_speed": netIn, "out_speed": netOut}
+		network["in_speed"], network["out_speed"] = netIn, netOut
+	}
+	if len(counters) > 0 && counters[0] != nil {
+		network["counters"] = counters[0]
+	}
+	if len(network) > 0 {
+		payload["net"] = network
 	}
 	return c.postJSON("/api/v2/server/machine/status", payload)
 }

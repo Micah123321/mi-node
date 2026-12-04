@@ -58,6 +58,24 @@ bash <(curl -fsSL https://raw.githubusercontent.com/Micah123321/mi-node/refs/hea
   -n 1
 ```
 
+### 自动登记宿主与采集
+
+原生 Linux 使用上述 `-a/-t/-n` 安装后，面板握手返回 `host_status: {enabled: true}` 时自动登记宿主并采集 CPU、内存、交换分区、根磁盘与网卡原始累计字节。旧面板握手没有该能力字段时不发送主机请求，首次遇到接口未实现也继续原有代理运行。无需 `machine/save`，节点继续使用原节点凭据和运行模式；更新管理的 scope 保持原规则。machine 模式继续使用原 machine 上报。
+
+配置可放在顶层（多实例共享默认值）或实例内：
+
+```yaml
+host_status:
+  enabled: false # 显式关闭；省略时默认启用，并先核实宿主来源
+  # proc_path: /host/proc
+  # machine_id_path: /host/machine-id
+  # interfaces: [eth0, ens3] # 精确网卡名；省略时沿用默认虚拟网卡排除规则
+```
+
+默认 `/proc` 需通过 PID 1、cgroup、挂载与命名空间检查；出现容器迹象或证据读取失败时跳过采集。容器部署需同时显式指定只读挂载的宿主 `/proc` 和宿主 `/etc/machine-id`，例如 `/host/proc` 与 `/host/machine-id`；还需能读取宿主 PID 1 的根目录及身份进行一致性核对。仅挂载其中之一或指向容器自身 procfs 时跳过。`host_id` 是去除换行后的有效 machine-id 的 SHA256 小写十六进制值，身份读取失败时不生成随机替代值，原文不发送。
+
+主机遥测通过独立异步循环发送 `POST /api/v2/server/host/status`，body 使用原 `node_id/token`，包含 `host_id`、`cpu`、`mem/swap/disk: {total, used}` 与 `net.counters: {sampled_at, boot_id, interfaces: [{name, rx_bytes, tx_bytes}]}`，响应读取 `data.machine_id`。每个节点首次请求用于关联宿主；同进程同面板同宿主复用一分钟采样缓存，后续周期发送合并。错误、超时与冲突不参与计费 ACK/重试；冲突保留原绑定，退出取消正在发送的请求并释放缓存。`xbctl` 合并配置时保留主机采集开关和路径。同面板同宿主的实例需使用一致的宿主路径与网卡选择；不同选择的实例暂停自身主机遥测，避免静默套用其它实例的采样配置。
+
 ### 小内存机器推荐命令
 
 下面这条命令会直接在宿主机部署节点，并额外写入 Go 运行时内存限制，适合希望压低内存占用的场景：

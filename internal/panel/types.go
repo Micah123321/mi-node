@@ -28,8 +28,9 @@ func (s *StringOrArray) UnmarshalJSON(data []byte) error {
 
 // HandshakeResponse is the response from POST /api/v2/server/handshake
 type HandshakeResponse struct {
-	WebSocket WSConfig `json:"websocket"`
-	Settings  Settings `json:"settings"`
+	HostStatus HostStatusCapability `json:"host_status"`
+	WebSocket  WSConfig             `json:"websocket"`
+	Settings   Settings             `json:"settings"`
 }
 
 func (h *HandshakeResponse) UnmarshalJSON(data []byte) error {
@@ -50,6 +51,10 @@ func (h *HandshakeResponse) UnmarshalJSON(data []byte) error {
 		}
 	}
 	return nil
+}
+
+type HostStatusCapability struct {
+	Enabled bool `json:"enabled"`
 }
 
 // WSConfig holds WebSocket connection settings from the panel

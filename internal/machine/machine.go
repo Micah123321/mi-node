@@ -359,12 +359,27 @@ func (o *Orchestrator) cleanupStaleNodeData(nodes []panel.MachineNode) {
 
 func (o *Orchestrator) reportMachineStatus() {
 	s := monitor.Collect()
+	var counters *panel.MachineTrafficCounters
+	sample, err := monitor.CollectMachineTraffic(o.cfg.Machine.TrafficHostProc, o.cfg.Machine.TrafficInterfaces)
+	if err != nil {
+		nlog.Core().Warn("machine traffic counters unavailable", "error", err)
+	} else if sample != nil {
+		counters = &panel.MachineTrafficCounters{
+			SampledAt: sample.SampledAt, BootID: sample.BootID,
+			Interfaces: make([]panel.MachineInterfaceCounters, 0, len(sample.Interfaces)),
+		}
+		for _, iface := range sample.Interfaces {
+			counters.Interfaces = append(counters.Interfaces, panel.MachineInterfaceCounters{
+				Name: iface.Name, RXBytes: iface.RXBytes, TXBytes: iface.TXBytes,
+			})
+		}
+	}
 	if err := o.client.ReportMachineStatus(
 		s.CPU,
 		[2]uint64{s.MemTotal, s.MemUsed},
 		[2]uint64{s.SwapTotal, s.SwapUsed},
 		[2]uint64{s.DiskTotal, s.DiskUsed},
-		s.NetInSpeed, s.NetOutSpeed,
+		s.NetInSpeed, s.NetOutSpeed, counters,
 	); err != nil {
 		nlog.Core().Warn("machine status report failed", "error", err)
 	}

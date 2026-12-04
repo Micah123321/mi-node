@@ -302,6 +302,8 @@ func (s *Service) Run(ctx context.Context) (runErr error) {
 		return fmt.Errorf("initial setup: %w", err)
 	}
 	defer s.kernel.Stop()
+	stopHostStatus := s.startHostStatus(ctx)
+	defer stopHostStatus()
 
 	// Set up tickers
 	trackTicker := time.NewTicker(positiveSecondsOrDefault(s.cfg.Node.TrackInterval, 10))
