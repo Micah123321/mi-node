@@ -27,7 +27,7 @@ type enrollmentRecovery struct {
 
 // A bootstrap run and a timer run can load config before either acquires the lock.
 func (a *Agent) refreshRecoveredConfig() error {
-	if !a.Config.Enrolled || !validToken(a.Config.Token) || a.Config.MachineIdentity == "" {
+	if os.Geteuid() != 0 || !a.Config.Enrolled || !validToken(a.Config.Token) || a.Config.MachineIdentity == "" {
 		return nil
 	}
 	c, err := loadConfigAt(a.Engine.Dir, func() (string, error) { return a.Config.MachineIdentity, nil })
