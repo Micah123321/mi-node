@@ -20,6 +20,7 @@ Wants=network-online.target
 Type=oneshot
 User=root
 UMask=0077
+EnvironmentFile=-/etc/mi-node/update-agent/bootstrap/environment.env
 ExecStart=/usr/local/bin/xbctl update-agent run
 TimeoutStartSec=0
 `

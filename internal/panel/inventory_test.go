@@ -18,6 +18,26 @@ import (
 	"github.com/micah123321/mi-node/internal/discovery"
 )
 
+func TestInventoryFollowsRecoveredIdentityWithoutProcessRestart(t *testing.T) {
+	resetInventory(t)
+	dir := t.TempDir()
+	if err := InitUpdateInventory("v1.0.0", dir); err != nil {
+		t.Fatal(err)
+	}
+	before := currentUpdateInventory()
+	id := "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	if err := os.WriteFile(filepath.Join(dir, "active-installation-id"), []byte(id+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	after := currentUpdateInventory()
+	if after.InstallationID != id || before.InstallationID == id || after.Version != before.Version {
+		t.Fatal("running inventory did not follow recovered identity")
+	}
+	if processInventory.Load().InstallationID != before.InstallationID {
+		t.Fatal("shared snapshot mutated")
+	}
+}
+
 // Tests using the process initializer are deliberately non-parallel.
 func resetInventory(t *testing.T) {
 	t.Helper()

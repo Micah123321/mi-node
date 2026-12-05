@@ -365,6 +365,12 @@ func (a *Agent) runAttempt(ctx context.Context, capability string, init string, 
 		return err
 	}
 	defer unlock()
+	if err := a.refreshRecoveredConfig(); err != nil {
+		return err
+	}
+	if err := a.finishEnrollmentRecovery(); err != nil {
+		return err
+	}
 	// Manual upgrades archive unsent automatic facts before taking their journal.
 	archives, err := filepath.Glob(filepath.Join(a.Engine.Dir, "pending-*.json"))
 	if err != nil {
@@ -445,8 +451,20 @@ func (a *Agent) runAttempt(ctx context.Context, capability string, init string, 
 		After int `json:"poll_after_seconds"`
 	}
 	if err = a.Client.Post(ctx, "/poll", body, &poll); err != nil {
-		a.publishPollStatus(capability, err)
-		return err
+		var api *APIError
+		if !a.Config.Disabled && errors.As(err, &api) && api.Status == 401 && api.Code == "invalid_credentials" {
+			recovered, recoveryErr := a.recoverDeletedEnrollment(ctx)
+			if recoveryErr != nil {
+				err = recoveryErr
+			} else if recovered {
+				body["installation_id"] = a.Config.InstallationID
+				err = a.Client.Post(ctx, "/poll", body, &poll)
+			}
+		}
+		if err != nil {
+			a.publishPollStatus(capability, err)
+			return err
+		}
 	}
 	a.publishPollStatus(capability, nil)
 	if poll.Candidate == nil || reason != nil {

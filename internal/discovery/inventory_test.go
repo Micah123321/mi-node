@@ -9,6 +9,28 @@ import (
 	"testing"
 )
 
+func TestActiveIdentityOverridesOldDiscoveryWithoutRecreatingIt(t *testing.T) {
+	dir := t.TempDir()
+	old, err := Load(dir, "v1.0.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	if err := os.WriteFile(filepath.Join(dir, "active-installation-id"), []byte(id+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	next, err := Load(dir, "v1.0.0")
+	if err != nil || next.InstallationID != id || next.InstallationID == old.InstallationID {
+		t.Fatal("confirmed identity not used", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "active-installation-id"), []byte("broken"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(dir, "v1.0.0"); err == nil {
+		t.Fatal("corrupt active identity ignored")
+	}
+}
+
 func TestPersistentConcurrentID(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "discovery")
 	const workers = 32

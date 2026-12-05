@@ -28,13 +28,16 @@ func InitUpdateInventory(version, directory string) error {
 	return inventoryError
 }
 
-// Only stable metadata is frozen; enrollment telemetry is read for every send.
+// Read confirmed identity changes and enrollment telemetry for every send.
 func currentUpdateInventory() *discovery.Inventory {
 	inventory := processInventory.Load()
 	if inventory == nil {
 		return nil
 	}
 	snapshot := *inventory
+	if id, err := discovery.ActiveInstallationID(inventoryDirectory); err == nil {
+		snapshot.InstallationID = id
+	}
 	snapshot.EnrollmentStatus = discovery.ReadEnrollmentStatus(inventoryDirectory)
 	return &snapshot
 }

@@ -34,7 +34,18 @@ func Load(directory, version string) (Inventory, error) {
 	return Inventory{InstallationID: id, Version: version, OS: runtime.GOOS, Arch: runtime.GOARCH, AutoEnrollSupported: true, EnrollmentStatus: ReadEnrollmentStatus(directory)}, nil
 }
 
+// ActiveInstallationID reads a confirmed identity change without creating an identity.
+func ActiveInstallationID(directory string) (string, error) {
+	if directory == "" {
+		directory = DefaultDirectory
+	}
+	return readID(filepath.Join(directory, "active-installation-id"))
+}
+
 func installationID(directory string) (string, error) {
+	if id, err := ActiveInstallationID(directory); !errors.Is(err, os.ErrNotExist) {
+		return id, err
+	}
 	path := filepath.Join(directory, "discovery-id")
 	if id, err := readID(path); !errors.Is(err, os.ErrNotExist) {
 		return id, err

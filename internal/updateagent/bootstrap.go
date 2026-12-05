@@ -133,6 +133,13 @@ func bootstrapUnits(ctx context.Context, directory, configPath, stateDirectory s
 	if err := writeBootstrapEnvironment(configPath, stateDirectory); err != nil {
 		return err
 	}
+	absoluteConfigPath, err := filepath.Abs(configPath)
+	if err != nil {
+		return err
+	}
+	if err := AtomicJSON(filepath.Join(stateDirectory, "recovery-source.json"), recoverySource{ConfigPath: absoluteConfigPath}); err != nil {
+		return err
+	}
 	status.stage, status.code = "bootstrap", ""
 	trackedCtl := func(ctx context.Context, args ...string) (string, error) {
 		output, err := ctl(ctx, args...)
