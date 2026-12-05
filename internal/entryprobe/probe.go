@@ -96,6 +96,12 @@ func probe(ctx context.Context, cfg Config, roots *x509.CertPool) (Output, error
 	if err != nil {
 		return Output{}, err
 	}
+	return runProbes(ctx, cfg, func(ctx context.Context, entry Entry) bool {
+		return probeEntry(ctx, method, entry, target, roots)
+	}), nil
+}
+
+func runProbes(ctx context.Context, cfg Config, check func(context.Context, Entry) bool) Output {
 	output := Output{Results: make([]Result, len(cfg.Entries))}
 	jobs := make(chan int)
 	var workers sync.WaitGroup
@@ -104,7 +110,7 @@ func probe(ctx context.Context, cfg Config, roots *x509.CertPool) (Output, error
 			for i := range jobs {
 				entry := cfg.Entries[i]
 				entryCtx, cancel := context.WithTimeout(ctx, time.Duration(cfg.TimeoutSeconds)*time.Second)
-				online := probeEntry(entryCtx, method, entry, target, roots)
+				online := check(entryCtx, entry)
 				cancel()
 				output.Results[i] = Result{Host: entry.Host, Port: entry.Port, Online: online}
 			}
@@ -115,7 +121,7 @@ func probe(ctx context.Context, cfg Config, roots *x509.CertPool) (Output, error
 	}
 	close(jobs)
 	workers.Wait()
-	return output, nil
+	return output
 }
 
 func prepare(cfg Config) (ss.Method, *url.URL, error) {

@@ -399,19 +399,101 @@ func TestTCPAcceptWithoutForwardingAndDeadline(t *testing.T) {
 }
 
 func TestConcurrencyAndOrder(t *testing.T) {
-	var active, maximum, accepted atomic.Int32
+	cfg := baseConfig()
+	cfg.TimeoutSeconds = 15
+	cfg.Entries = make([]Entry, MaxEntries)
+	for i := range cfg.Entries {
+		cfg.Entries[i] = Entry{Host: "127.0.0.1", Port: i + 1}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	started := make(chan struct{}, MaxEntries)
+	finished := make(chan struct{}, MaxEntries)
+	release := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	done := make(chan Output, 1)
+	var active, maximum atomic.Int32
+	var calls [MaxEntries]atomic.Int32
+	go func() {
+		done <- runProbes(ctx, cfg, func(ctx context.Context, entry Entry) bool {
+			i := entry.Port - 1
+			calls[i].Add(1)
+			current := active.Add(1)
+			defer func() {
+				active.Add(-1)
+				finished <- struct{}{}
+			}()
+			for previous := maximum.Load(); current > previous && !maximum.CompareAndSwap(previous, current); previous = maximum.Load() {
+			}
+			started <- struct{}{}
+			gate := release
+			if i == 0 {
+				gate = releaseFirst
+			}
+			select {
+			case <-gate:
+				return i%2 == 0
+			case <-ctx.Done():
+				return false
+			}
+		})
+	}()
+	// No worker may finish until the full first wave is inside the check function.
+	for range MaxConcurrency {
+		select {
+		case <-started:
+		case <-ctx.Done():
+			t.Fatal("workers did not reach concurrency barrier")
+		}
+	}
+	if got := active.Load(); got != MaxConcurrency {
+		t.Fatalf("active checks = %d, want %d", got, MaxConcurrency)
+	}
+	close(release)
+	// Hold the first input until every other check finishes to force reordering.
+	for range MaxEntries - 1 {
+		select {
+		case <-finished:
+		case <-ctx.Done():
+			t.Fatal("remaining checks did not finish")
+		}
+	}
+	close(releaseFirst)
+	var result Output
+	select {
+	case result = <-done:
+	case <-ctx.Done():
+		t.Fatal("batch did not finish")
+	}
+	if maximum.Load() != MaxConcurrency || active.Load() != 0 {
+		t.Fatalf("maximum/active checks = %d/%d, want %d/0", maximum.Load(), active.Load(), MaxConcurrency)
+	}
+	if len(result.Results) != MaxEntries {
+		t.Fatal("incomplete batch")
+	}
+	for i, r := range result.Results {
+		want := Result{Host: cfg.Entries[i].Host, Port: cfg.Entries[i].Port, Online: i%2 == 0}
+		if r != want || calls[i].Load() != 1 {
+			t.Fatalf("entry %d: result = %+v, want %+v; calls = %d", i, r, want, calls[i].Load())
+		}
+	}
+}
+
+func TestNetworkBatchAndOrder(t *testing.T) {
+	var accepted atomic.Int32
+	finished := make(chan struct{}, MaxEntries)
 	entry := startTCP(t, func(conn net.Conn) {
 		accepted.Add(1)
-		current := active.Add(1)
-		defer active.Add(-1)
-		for previous := maximum.Load(); current > previous && !maximum.CompareAndSwap(previous, current); previous = maximum.Load() {
-		}
+		defer func() { finished <- struct{}{} }()
 		_, _ = io.Copy(io.Discard, conn)
 	})
 	cfg := baseConfig()
 	cfg.Entries = make([]Entry, MaxEntries)
-	// Alternate a real black hole with immediately refused connections to force completion reordering.
-	closed := startTCP(t, func(net.Conn) {})
+	// Alternate a real black hole with immediately closed connections.
+	closed := startTCP(t, func(net.Conn) {
+		accepted.Add(1)
+		finished <- struct{}{}
+	})
 	for i := range cfg.Entries {
 		cfg.Entries[i] = entry
 		if i%3 == 1 {
@@ -427,7 +509,17 @@ func TestConcurrencyAndOrder(t *testing.T) {
 			t.Fatal("order or offline status incorrect")
 		}
 	}
-	if maximum.Load() > MaxConcurrency || maximum.Load() < 2 || accepted.Load() != 14 {
-		t.Fatal("concurrency bound or full batch processing failed")
+	// Server cleanup can lag behind client timeouts; it is not a worker count.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for range MaxEntries {
+		select {
+		case <-finished:
+		case <-ctx.Done():
+			t.Fatal("server did not finish the full batch")
+		}
+	}
+	if accepted.Load() != MaxEntries {
+		t.Fatalf("accepted connections = %d, want %d", accepted.Load(), MaxEntries)
 	}
 }
