@@ -86,6 +86,9 @@ func manualUpgrade(args []string, e *updateagent.Engine, lock func(string) (func
 	if err = e.ManualAllowed(); err != nil {
 		return err
 	}
+	if err = e.CleanupStages(nil); err != nil {
+		return err
+	}
 	var staged [2]string
 	for i, name := range []string{"mi-node", "xbctl"} {
 		f, err := os.CreateTemp(filepath.Dir(e.Paths[i]), "."+name+"-manual-*")

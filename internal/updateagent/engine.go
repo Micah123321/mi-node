@@ -36,6 +36,7 @@ type Transaction struct {
 	Manual        bool
 }
 type Engine struct {
+	space       func(string) (uint64, error)
 	JournalPath string
 	Dir         string
 	Paths       [2]string
@@ -78,6 +79,9 @@ func (e *Engine) event(t *Transaction, state, code string) error {
 	return e.Save(t)
 }
 func (e *Engine) Prepare(t *Transaction, staged [2]string) error {
+	if err := e.checkSpace([2]Artifact{}); err != nil {
+		return err
+	}
 	t.Before = HealthSnapshot{}
 	if e.Snapshot != nil {
 		s, err := e.Snapshot()
@@ -112,6 +116,7 @@ func (e *Engine) Prepare(t *Transaction, staged [2]string) error {
 	return e.Save(t)
 }
 func (e *Engine) Install(ctx context.Context, t *Transaction) error {
+	defer t.cleanupResolvedStages()
 	// The server ACK and its durable local record precede any binary mutation.
 	if !t.Manual {
 		if err := e.event(t, "installing", ""); err != nil {
@@ -215,6 +220,7 @@ func (e *Engine) Recover(ctx context.Context, t *Transaction) error {
 		return nil
 	}
 	// Even two new hashes do not prove a completed health window after a crash.
+	defer t.cleanupResolvedStages()
 	return e.Rollback(ctx, t, "health_failed")
 }
 func (e *Engine) ManualAllowed() error {

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -125,9 +126,11 @@ func Enroll(ctx context.Context, authority string, ticket Enrollment, auth map[s
 }
 
 type Agent struct {
-	Config Config
-	Client *Client
-	Engine *Engine
+	Config         Config
+	Client         *Client
+	Engine         *Engine
+	probe          func(string) (VersionInfo, error)
+	downloadClient func() *http.Client
 }
 
 func NewAgent(c Config) (*Agent, error) {
@@ -135,7 +138,7 @@ func NewAgent(c Config) (*Agent, error) {
 	if err != nil {
 		return nil, err
 	}
-	a := &Agent{c, client, NewEngine()}
+	a := &Agent{Config: c, Client: client, Engine: NewEngine()}
 	a.Engine.Emit = a.Queue
 	return a, nil
 }
@@ -208,10 +211,11 @@ func (a *Agent) Flush(ctx context.Context, t *Transaction) error {
 	}
 	return nil
 }
-func observeVersions(paths [2]string) Versions {
+func observeVersions(paths [2]string) Versions { return probeVersions(paths, Probe) }
+func probeVersions(paths [2]string, probe func(string) (VersionInfo, error)) Versions {
 	var result Versions
 	for i, p := range paths {
-		v, e := Probe(p)
+		v, e := probe(p)
 		if e != nil {
 			continue
 		}
@@ -275,7 +279,22 @@ func (a *Agent) Execute(ctx context.Context, t *Transaction) error {
 	if err != nil {
 		return a.finish(t, "failed", "arch_mismatch")
 	}
-	old := observeVersions(a.Engine.Paths)
+	var staged [2]string
+	for i, artifact := range pair {
+		staged[i] = filepath.Join(filepath.Dir(a.Engine.Paths[i]), "."+artifact.Component+".stage-"+t.ClaimID)
+	}
+	defer func() {
+		if !t.Started || t.Resolved {
+			for _, p := range staged {
+				_ = removeRegular(p)
+			}
+		}
+	}()
+	probe := a.probe
+	if probe == nil {
+		probe = Probe
+	}
+	old := probeVersions(a.Engine.Paths, probe)
 	t.OldVersions = old
 	if old.Node == nil || old.CLI == nil || *old.Node != *old.CLI {
 		return a.finish(t, "failed", "binary_version_mismatch")
@@ -317,14 +336,18 @@ func (a *Agent) Execute(ctx context.Context, t *Transaction) error {
 	if err = a.Queue(t, "downloading", ""); err != nil {
 		return err
 	}
-	var staged [2]string
+	if err = a.Engine.checkSpace(pair); err != nil {
+		return a.finish(t, "failed", "download_failed")
+	}
+	client := a.downloadClient
+	if client == nil {
+		client = DownloadClient
+	}
 	for i, artifact := range pair {
-		staged[i] = filepath.Join(filepath.Dir(a.Engine.Paths[i]), "."+artifact.Component+".stage-"+t.ClaimID)
-		_ = os.Remove(staged[i])
 		if !allowed.Load() {
 			return a.finish(t, "canceled", "policy_disabled")
 		}
-		if err = Download(work, DownloadClient(), artifact, staged[i]); err != nil {
+		if err = Download(work, client(), artifact, staged[i]); err != nil {
 			code := err.Error()
 			if code != "checksum_mismatch" && code != "size_mismatch" {
 				code = "download_failed"
@@ -342,7 +365,7 @@ func (a *Agent) Execute(ctx context.Context, t *Transaction) error {
 	}
 	// Neither executable is invoked before BOTH hashes/sizes/ELF headers pass.
 	for i, p := range staged {
-		v, e := Probe(p)
+		v, e := probe(p)
 		if e != nil || v.Version != t.TargetVersion || v.OS != "linux" || v.Arch != pair[i].Arch {
 			return a.finish(t, "failed", "binary_version_mismatch")
 		}
@@ -360,6 +383,10 @@ func (a *Agent) finish(t *Transaction, state, code string) error {
 	return a.Queue(t, state, code)
 }
 func (a *Agent) runAttempt(ctx context.Context, capability string, init string, container bool) error {
+	return a.runWithLock(ctx, capability, init, container, false)
+}
+
+func (a *Agent) runWithLock(ctx context.Context, capability, init string, container, timer bool) error {
 	unlock, err := Lock(a.Engine.Paths[0])
 	if err != nil {
 		return err
@@ -371,6 +398,11 @@ func (a *Agent) runAttempt(ctx context.Context, capability string, init string, 
 	if err := a.finishEnrollmentRecovery(); err != nil {
 		return err
 	}
+	return a.runLocked(ctx, capability, init, container, timer)
+}
+
+func (a *Agent) processAttempt(ctx context.Context, capability, init string, container bool, t *Transaction, retry *retryState) error {
+	defer func() { retry.observe(t, time.Now()) }()
 	// Manual upgrades archive unsent automatic facts before taking their journal.
 	archives, err := filepath.Glob(filepath.Join(a.Engine.Dir, "pending-*.json"))
 	if err != nil {
@@ -392,8 +424,12 @@ func (a *Agent) runAttempt(ctx context.Context, capability string, init string, 
 			return err
 		}
 	}
-	t, err := a.Engine.Load()
-	if err == nil {
+	if t != nil {
+		// Replaying a rejected gate or ending an interrupted download may
+		// resolve a protected stage without entering Install or Recover.
+		if !t.Resolved && !t.Started {
+			defer t.cleanupResolvedStages()
+		}
 		if t.Started && !t.Resolved {
 			if err = a.Engine.Recover(ctx, t); err != nil {
 				return err
@@ -424,9 +460,8 @@ func (a *Agent) runAttempt(ctx context.Context, capability string, init string, 
 			}
 			return a.finish(t, "failed", code)
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
 	}
+	retry.observe(t, time.Now())
 	var reason *string
 	if capability != "" {
 		reason = &capability
@@ -476,6 +511,9 @@ func (a *Agent) runAttempt(ctx context.Context, capability string, init string, 
 	}
 	if !uuidRE.MatchString(poll.Candidate.TaskID) || poll.Candidate.Revision < 1 || (!poll.Candidate.Manual && poll.Candidate.Revision != poll.Policy.Revision) {
 		return fmt.Errorf("invalid candidate")
+	}
+	if retry.cooling(*poll.Candidate, time.Now()) {
+		return nil
 	}
 	t = &Transaction{TaskID: poll.Candidate.TaskID, ClaimID: UUID(), Candidate: *poll.Candidate, CredentialRef: "config.json", Phase: "claiming"}
 	if err = a.Engine.Save(t); err != nil {

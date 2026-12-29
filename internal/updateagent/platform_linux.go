@@ -10,6 +10,14 @@ import (
 	"syscall"
 )
 
+func availableSpace(path string) (uint64, error) {
+	var s syscall.Statfs_t
+	if err := syscall.Statfs(path, &s); err != nil {
+		return 0, err
+	}
+	return s.Bavail * uint64(s.Bsize), nil
+}
+
 func syncDir(path string) error {
 	f, e := os.Open(path)
 	if e != nil {

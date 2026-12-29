@@ -10,12 +10,46 @@ import (
 )
 
 type retryState struct {
-	Failures int       `json:"failures"`
-	Next     time.Time `json:"next_attempt_at"`
+	Failures    int        `json:"failures"`
+	Next        time.Time  `json:"next_attempt_at"`
+	LastClaim   string     `json:"last_failed_claim,omitempty"`
+	LastTask    string     `json:"last_failed_task,omitempty"`
+	LastVersion string     `json:"last_failed_version,omitempty"`
+	Attempts    int        `json:"target_failures,omitempty"`
+	RetryAt     *time.Time `json:"target_retry_at,omitempty"`
 }
 
-// Timer invocations use persisted backoff without delaying unresolved local recovery.
-func (a *Agent) Run(ctx context.Context, capability, init string, container bool) (result error) {
+// A failed update can have a successful HTTP ACK. Count terminal outcomes
+// once per claim, including when a crash preceded the retry file write.
+func (r *retryState) observe(t *Transaction, now time.Time) {
+	if t == nil || !t.Resolved || t.Manual || t.ClaimID == "" || t.ClaimID == r.LastClaim {
+		return
+	}
+	switch t.Phase {
+	case "succeeded", "skipped":
+		r.LastClaim, r.LastTask, r.LastVersion, r.Attempts, r.RetryAt = "", "", "", 0, nil
+	case "failed", "rolled_back", "canceled":
+		if t.TargetVersion != r.LastVersion || t.TaskID != r.LastTask {
+			r.Attempts = 0
+		}
+		r.LastClaim, r.LastTask, r.LastVersion = t.ClaimID, t.TaskID, t.TargetVersion
+		delays := [...]time.Duration{5 * time.Minute, 15 * time.Minute, 45 * time.Minute, 2 * time.Hour, 24 * time.Hour}
+		r.Attempts = min(max(r.Attempts, 0), len(delays)-1) + 1
+		next := now.Add(delays[r.Attempts-1])
+		r.RetryAt = &next
+	}
+}
+
+func (r *retryState) cooling(c Candidate, now time.Time) bool {
+	return r.LastTask == c.TaskID && r.LastVersion == c.Version && r.RetryAt != nil && now.Before(*r.RetryAt)
+}
+
+func (a *Agent) Run(ctx context.Context, capability, init string, container bool) error {
+	return a.runWithLock(ctx, capability, init, container, true)
+}
+
+// The binary lock also serializes retry state read/modify/write.
+func (a *Agent) runLocked(ctx context.Context, capability, init string, container, timer bool) (result error) {
 	path := filepath.Join(a.Engine.Dir, "retry.json")
 	var retry retryState
 	if err := readJSON(path, &retry); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -25,13 +59,17 @@ func (a *Agent) Run(ctx context.Context, capability, init string, container bool
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	needsRecovery := err == nil && tx.Started && !tx.Resolved
-	if !needsRecovery && time.Now().Before(retry.Next) {
-		return nil
+	if err != nil {
+		tx = nil
+	}
+	cleanupErr := a.Engine.CleanupStages(tx)
+	needsRecovery := tx != nil && (tx.Started || tx.InstallingACK) && !tx.Resolved
+	if timer && !needsRecovery && time.Now().Before(retry.Next) {
+		return cleanupErr
 	}
 	defer func() {
 		if result == nil {
-			retry = retryState{}
+			retry.Failures, retry.Next = 0, time.Time{}
 		} else {
 			retry.Failures++
 			shift := retry.Failures - 1
@@ -55,5 +93,8 @@ func (a *Agent) Run(ctx context.Context, capability, init string, container bool
 			result = errors.Join(result, saveErr)
 		}
 	}()
-	return a.runAttempt(ctx, capability, init, container)
+	if cleanupErr != nil && !needsRecovery {
+		return cleanupErr
+	}
+	return errors.Join(a.processAttempt(ctx, capability, init, container, tx, &retry), cleanupErr)
 }
