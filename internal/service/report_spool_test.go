@@ -270,7 +270,8 @@ func legacySpoolChecksum(t *testing.T, v legacyReportSpool) string {
 }
 
 func spoolTestAccessReport(id string) controlplane.AccessReport {
-	return controlplane.AccessReport{Version: 1, ReportID: "access-" + id, BillingReportID: id, Kernel: "sing-box", ObservedAt: 1700000100, Coverage: "complete", Totals: map[int][2]int64{1: {10, 20}}, Entries: []access.Entry{destinationEntry(1, 10, 20)}}
+	entry := destinationEntry(1, 10, 20)
+	return controlplane.AccessReport{Version: 1, ReportID: "access-" + id, BillingReportID: id, Kernel: "sing-box", ObservedAt: entry.LastSeen, Coverage: "complete", Totals: map[int][2]int64{1: {10, 20}}, Entries: []access.Entry{entry}}
 }
 
 func TestSpoolLegacyCacheRestores(t *testing.T) {

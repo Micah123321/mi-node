@@ -120,12 +120,27 @@ func (s *Service) loadReportSpool() error {
 		seen[b.ReportID] = true
 		queue = append(queue, &controlplane.ReportPayload{ReportID: b.ReportID, Traffic: b.Traffic, Access: b.Access})
 	}
-	for _, report := range v.DeferredAccess {
-		if err := validateAccessReport(report); err != nil {
-			return fmt.Errorf("invalid deferred access batch (preserved): %w", err)
+	// Never normalize or discard anything before verifying both checksums and
+	// every accounting batch. Only the optional access data can be repaired.
+	// The next regular atomic checkpoint will persist the sanitized queue.
+	for _, p := range queue {
+		if p.Access != nil {
+			if err := restoreAccessReport(p.Access); err != nil {
+				s.noteInvalidAccess(*p.Access, err)
+				p.Access = nil
+			}
 		}
 	}
-	s.deferredAccess = v.DeferredAccess
+	var deferred []controlplane.AccessReport
+	for i := range v.DeferredAccess {
+		report := &v.DeferredAccess[i]
+		if err := restoreAccessReport(report); err != nil {
+			s.noteInvalidAccess(*report, err)
+			continue
+		}
+		deferred = append(deferred, *report)
+	}
+	s.deferredAccess = deferred
 	s.reportQueue = queue
 	if len(queue) > 0 {
 		s.pendingReport = queue[0]

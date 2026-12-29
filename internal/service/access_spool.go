@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/micah123321/mi-node/internal/access"
 	"github.com/micah123321/mi-node/internal/controlplane"
 	"github.com/micah123321/mi-node/internal/nlog"
 )
@@ -100,21 +101,22 @@ func decodeAccessSpool(data []byte, identity string) (accessSpool, error) {
 	if v.Version != 1 || v.Identity != identity || v.Checksum != accessChecksum(v) || v.DroppedEntries < 0 || len(v.Reports) > 512 {
 		return v, fmt.Errorf("access spool identity/checksum mismatch (preserved)")
 	}
-	seen := make(map[string]bool, len(v.Reports))
-	for _, report := range v.Reports {
-		if seen[report.ReportID] {
-			return v, fmt.Errorf("duplicate access spool ID (preserved)")
-		}
-		if err := validateAccessReport(report); err != nil {
-			return v, fmt.Errorf("invalid access spool report (preserved): %w", err)
-		}
-		seen[report.ReportID] = true
-	}
 	if err := validateAccessReceipts(v.Receipts); err != nil {
 		return v, err
 	}
 	if (len(v.Receipts) > 0 || v.ReceiptsChecksum != "") && v.ReceiptsChecksum != accessReceiptsChecksum(v) {
 		return v, fmt.Errorf("access receipt checksum mismatch (preserved)")
+	}
+	seen := make(map[string]bool, len(v.Reports))
+	for i := range v.Reports {
+		report := &v.Reports[i]
+		if seen[report.ReportID] {
+			return v, fmt.Errorf("duplicate access spool ID (preserved)")
+		}
+		if err := restoreAccessReport(report); err != nil {
+			return v, fmt.Errorf("invalid access spool report (preserved): %w", err)
+		}
+		seen[report.ReportID] = true
 	}
 	return v, nil
 }
@@ -533,17 +535,58 @@ func (s *Service) loadAccessSourcesLocked() error {
 	return nil
 }
 
-func validateAccessReport(report controlplane.AccessReport) error {
-	if report.Version != 1 || report.ReportID == "" || len(report.ReportID) > 128 || report.BillingReportID == "" || len(report.BillingReportID) > 128 || len(report.Entries) > maxAccessEntries || report.ObservedAt <= 0 || report.DroppedEntries < 0 {
+// Restore only after checking all on-disk checksums, including receipts. Old
+// collectors overwrote LastSeen on every packet, even across a clock step.
+// Keep replay deterministic by using only times stored in this report.
+func restoreAccessReport(report *controlplane.AccessReport) error {
+	if err := validateAccessEnvelope(*report); err != nil {
+		return err
+	}
+	reordered, unknown := 0, 0
+	for i := range report.Entries {
+		e := &report.Entries[i]
+		if orderAccessTimes(e) {
+			reordered++
+		}
+		if !validAccessInterval(*e, report.ObservedAt) {
+			// An entire bucket can be left in the future after a large step.
+			// Keep the bytes and all other rows, without inventing timestamps
+			// for a known destination. The historical bucket size is unknown.
+			at := report.ObservedAt
+			*e = access.Entry{UserID: e.UserID, Upload: e.Upload, Download: e.Download,
+				Network: "unknown", DomainSource: "unknown", BucketAt: at, FirstSeen: at, LastSeen: at}
+			report.Coverage = "partial"
+			report.DroppedEntries++
+			unknown++
+		}
+	}
+	if err := validateAccessReport(*report); err != nil {
+		return err
+	}
+	if reordered+unknown > 0 {
+		nlog.Core().Warn("recovered access timestamps after clock rollback", "reordered", reordered, "unattributed", unknown)
+	}
+	return nil
+}
+
+func validateAccessEnvelope(report controlplane.AccessReport) error {
+	if report.Version != 1 || report.ReportID == "" || len(report.ReportID) > 128 || report.BillingReportID == "" || len(report.BillingReportID) > 128 || len(report.Entries) > maxAccessEntries || report.ObservedAt <= 0 || report.ObservedAt > maxAccessTimestamp || report.DroppedEntries < 0 {
 		return fmt.Errorf("invalid access report envelope")
 	}
 	if report.Coverage != "complete" && report.Coverage != "partial" {
 		return fmt.Errorf("invalid access coverage")
 	}
+	return nil
+}
+
+func validateAccessReport(report controlplane.AccessReport) error {
+	if err := validateAccessEnvelope(report); err != nil {
+		return err
+	}
 	sums := make(map[int][2]int64)
 	for _, e := range report.Entries {
 		budget, exists := report.Totals[e.UserID]
-		if !exists || e.UserID <= 0 || e.Upload < 0 || e.Download < 0 || e.FirstSeen <= 0 || e.LastSeen < e.FirstSeen || e.BucketAt <= 0 {
+		if !exists || e.UserID <= 0 || e.Upload < 0 || e.Download < 0 || !validAccessInterval(e, report.ObservedAt) {
 			return fmt.Errorf("invalid destination entry")
 		}
 		sum := sums[e.UserID]

@@ -78,6 +78,50 @@ func TestCollectorSlicesLiveFlowAndKeepsDisabledTail(t *testing.T) {
 	}
 }
 
+func TestCollectorClockRollbackWithinBucket(t *testing.T) {
+	c := NewCollector(Config{Enabled: true, BucketSeconds: 300})
+	at := int64(950)
+	c.now = func() time.Time { return time.Unix(at, 0) }
+	flow := c.NewFlow(1, Target{})
+	flow.Add(3, 5)
+	at = 980
+	flow.Add(7, 11)
+	at = 910
+	flow.Add(13, 17)
+
+	s := c.Drain()
+	if len(s.Entries) != 1 || s.DroppedEntries != 0 {
+		t.Fatalf("unexpected snapshot: %+v", s)
+	}
+	e := s.Entries[0]
+	if e.BucketAt != 900 || e.FirstSeen != 910 || e.LastSeen != 980 || e.Upload != 23 || e.Download != 33 || e.Connections != 1 {
+		t.Fatalf("rollback within bucket: %+v", e)
+	}
+}
+
+func TestCollectorClockRollbackAcrossBuckets(t *testing.T) {
+	c := NewCollector(Config{Enabled: true, BucketSeconds: 300})
+	at := int64(1201)
+	c.now = func() time.Time { return time.Unix(at, 0) }
+	flow := c.NewFlow(1, Target{})
+	flow.Add(3, 5)
+	at = 1199
+	flow.Add(7, 11)
+	at = 1200
+	flow.Add(13, 17)
+
+	s := c.Drain()
+	if len(s.Entries) != 2 || s.DroppedEntries != 0 {
+		t.Fatalf("unexpected snapshot: %+v", s)
+	}
+	if e := s.Entries[0]; e.BucketAt != 900 || e.FirstSeen != 1199 || e.LastSeen != 1199 || e.Upload != 7 || e.Download != 11 || e.Connections != 0 {
+		t.Fatalf("earlier bucket: %+v", e)
+	}
+	if e := s.Entries[1]; e.BucketAt != 1200 || e.FirstSeen != 1200 || e.LastSeen != 1201 || e.Upload != 16 || e.Download != 22 || e.Connections != 1 {
+		t.Fatalf("later bucket: %+v", e)
+	}
+}
+
 func TestCollectorConcurrentDrainNoLostOrDuplicatedBytes(t *testing.T) {
 	c := NewCollector(Config{Enabled: true})
 	const workers = 8

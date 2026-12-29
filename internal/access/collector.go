@@ -195,9 +195,12 @@ func (c *Collector) record(uid int, target Target, u, d, connections int64) bool
 		if s.entries == nil {
 			s.entries = make(map[key]Entry)
 		}
-		e = Entry{UserID: uid, Domain: target.Domain, IP: target.IP, Port: target.Port, Network: target.Network, DomainSource: target.DomainSource, BucketAt: bucket, FirstSeen: at}
+		e = Entry{UserID: uid, Domain: target.Domain, IP: target.IP, Port: target.Port, Network: target.Network, DomainSource: target.DomainSource, BucketAt: bucket, FirstSeen: at, LastSeen: at}
+	} else {
+		// Wall-clock readings can arrive out of order within a bucket.
+		e.FirstSeen = min(e.FirstSeen, at)
+		e.LastSeen = max(e.LastSeen, at)
 	}
-	e.LastSeen = at
 	e.Upload += u
 	e.Download += d
 	e.Connections += connections

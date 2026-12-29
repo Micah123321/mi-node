@@ -21,9 +21,10 @@ func (s *memoryTestSink) Report(context.Context, controlplane.ReportPayload) err
 func (s *memoryTestSink) ReportAccess(context.Context, controlplane.AccessReport) error { return s.err }
 
 func memoryAccessReport(id string) controlplane.AccessReport {
+	entry := destinationEntry(1, 10, 20)
 	return controlplane.AccessReport{
-		Version: 1, ReportID: id, BillingReportID: id, Kernel: "sing-box", Coverage: "complete", ObservedAt: 1,
-		Totals: map[int][2]int64{1: {10, 20}}, Entries: []access.Entry{destinationEntry(1, 10, 20)},
+		Version: 1, ReportID: id, BillingReportID: id, Kernel: "sing-box", Coverage: "complete", ObservedAt: entry.LastSeen,
+		Totals: map[int][2]int64{1: {10, 20}}, Entries: []access.Entry{entry},
 	}
 }
 

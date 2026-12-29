@@ -55,6 +55,23 @@ func accessKey(e access.Entry) string {
 	return fmt.Sprintf("%d|%d|%s|%s|%d|%s|%s", e.UserID, e.BucketAt, e.Domain, e.IP, e.Port, e.Network, e.DomainSource)
 }
 
+// The panel allows a sample to lead the report clock by at most five minutes.
+// Compare against the recorded observation, never the wall clock during replay.
+const maxAccessTimestamp = 253402214400
+
+func validAccessInterval(e access.Entry, observedAt int64) bool {
+	return e.BucketAt > 0 && e.FirstSeen > 0 && e.FirstSeen <= e.LastSeen &&
+		e.BucketAt <= e.LastSeen && e.LastSeen <= maxAccessTimestamp && e.LastSeen <= observedAt+300
+}
+
+func orderAccessTimes(e *access.Entry) bool {
+	if e.LastSeen <= 0 || e.LastSeen >= e.FirstSeen {
+		return false
+	}
+	e.FirstSeen, e.LastSeen = e.LastSeen, e.FirstSeen
+	return true
+}
+
 // Sampling the cumulative billing counters and the live destination counters is
 // not atomic. Carry excess destination bytes forward instead of over-attributing
 // them to the previous accounting sample; represent missing evidence explicitly.
@@ -69,10 +86,14 @@ func (s *Service) prepareAccessReport(billingID string, totals map[int][2]int64)
 		return nil
 	}
 	snapshot := p.DrainAccess()
+	now := time.Now().Unix()
 	s.accessSampleDropped += snapshot.DroppedEntries
 	merged := make(map[string]access.Entry, len(s.accessPending)+len(snapshot.Entries))
 	add := func(e access.Entry) {
-		if e.UserID <= 0 || e.Upload < 0 || e.Download < 0 {
+		// Validate before merging so a bad sample cannot taint a good row.
+		// Unattributed bytes still come from the original billing budget below.
+		orderAccessTimes(&e)
+		if e.UserID <= 0 || e.Upload < 0 || e.Download < 0 || !validAccessInterval(e, now) {
 			s.accessSampleDropped++
 			return
 		}
@@ -105,7 +126,6 @@ func (s *Service) prepareAccessReport(billingID string, totals map[int][2]int64)
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
-	now := time.Now().Unix()
 	remaining := make(map[int][2]int64, len(totals))
 	copiedTotals := make(map[int][2]int64, len(totals))
 	for uid, value := range totals {
@@ -166,6 +186,11 @@ func (s *Service) prepareAccessReport(billingID string, totals map[int][2]int64)
 		return nil
 	}
 	report := &controlplane.AccessReport{Version: 1, ReportID: "access-" + billingID, BillingReportID: billingID, Kernel: s.kernel.Name(), ObservedAt: now, Coverage: coverage, DroppedEntries: s.accessSampleDropped, Totals: copiedTotals, Entries: entries}
+	if err := validateAccessReport(*report); err != nil {
+		s.accessSampleDropped += int64(len(entries))
+		nlog.Core().Warn("invalid access sample excluded from billing spool", "error", err, "entries", len(entries))
+		return nil
+	}
 	s.accessSampleDropped = 0
 	return report
 }
@@ -233,6 +258,12 @@ func (s *Service) deferAccessReport(report controlplane.AccessReport) {
 			return
 		}
 	}
+	// Admission can also fail on permanently invalid data. Retrying that data
+	// would block every subsequent batch and persist the failure across restarts.
+	if err := validateAccessReport(report); err != nil {
+		s.noteInvalidAccess(report, err)
+		return
+	}
 	s.deferredAccess = append(s.deferredAccess, report)
 	for len(s.deferredAccess) > 0 {
 		data, err := json.Marshal(s.deferredAccess)
@@ -251,10 +282,23 @@ func (s *Service) deferAccessReport(report controlplane.AccessReport) {
 	}
 }
 
+func (s *Service) noteInvalidAccess(report controlplane.AccessReport, err error) {
+	// Only count the rows actually present. The rejected envelope's loss
+	// counter can itself be invalid.
+	s.accessMu.Lock()
+	s.accessDropped += int64(len(report.Entries))
+	s.accessMu.Unlock()
+	nlog.Core().Warn("invalid access detail isolated from billing", "error", err, "entries", len(report.Entries))
+}
+
 func (s *Service) retryDeferredAccess() {
 	for len(s.deferredAccess) > 0 {
 		if err := s.enqueueAccessReport(s.deferredAccess[0]); err != nil {
-			return
+			invalid := validateAccessReport(s.deferredAccess[0])
+			if invalid == nil {
+				return // transient I/O failure: keep the original ID and payload
+			}
+			s.noteInvalidAccess(s.deferredAccess[0], invalid)
 		}
 		s.deferredAccess[0] = controlplane.AccessReport{}
 		s.deferredAccess = s.deferredAccess[1:]

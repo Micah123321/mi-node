@@ -83,14 +83,31 @@ shutdown.
 
 Before sending, accounting batches are written atomically to a checksummed
 `report-<identity>.json` file in `kernel.config_dir`. The identity hashes the
-panel URL and node ID. Only report IDs and traffic bytes are saved; credentials,
-IP addresses and runtime metrics are excluded. ACK processing atomically
-updates the queue; if that update fails, the same ID is replayed safely.
+panel URL and node ID. Accounting records contain report IDs and traffic bytes.
+When destination logging is enabled, optional staged and deferred details can
+also contain destination domains and IPs. Treat the spool as private. ACK
+processing atomically updates the queue. A failed checkpoint replays the same
+billing ID and byte counts.
 
-Startup validates and restores pending batches before sampling. Corrupt or
-mismatched files are preserved and startup fails explicitly. Shutdown persists
-new tail bytes as a separate batch before retrying older reports, so a network
-failure can be recovered on the next start. Do not delete pending spool files.
+Startup verifies the original checksums, identity and billing batches before
+recovering any details. Unreadable, corrupt or mismatched accounting files
+still fail startup and are preserved. Shutdown persists new tail bytes as a
+separate batch before retrying older reports. Keep pending spool files in place.
+
+### Clock rollback during access collection
+
+Within each destination bucket the collector keeps the earliest and latest
+observed seconds. On upgrade, the node orders reversed endpoints in verified
+billing and access spools in memory. The next normal checkpoint or ACK advances
+the queue. This also works when there are no outstanding billing batches.
+No manual cache edits are needed. An archived file outside the active queue is
+not loaded automatically. Never overwrite newer pending batches with a backup.
+
+The panel allows entry times up to 300 seconds beyond the report observation.
+When an interval cannot be used, its bytes remain in the billing budget and
+appear as unknown destination traffic with partial coverage. Invalid optional
+reports that still fail validation are logged and excluded from billing replay.
+Temporary failures writing valid details still use the deferred queue.
 
 The executable allows 120 seconds for shutdown and the installed systemd unit
 allows 130 seconds. Existing units need the updated timeout applied separately.
