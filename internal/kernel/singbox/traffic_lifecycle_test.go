@@ -21,6 +21,24 @@ func trafficTestNode(t *testing.T) *model.NodeSpec {
 	listener.Close()
 	return &model.NodeSpec{Protocol: "vless", ServerPort: port}
 }
+
+// A TCP allocation alone does not exclude reserved or occupied UDP ports.
+// Check both for fixtures that switch transports or listen on both at once.
+func dualTransportTestNode(t *testing.T) *model.NodeSpec {
+	t.Helper()
+	for attempt := 0; ; attempt++ {
+		node := trafficTestNode(t)
+		packet, err := net.ListenUDP("udp", &net.UDPAddr{Port: node.ServerPort})
+		if err == nil {
+			_ = packet.Close()
+			return node
+		}
+		if attempt == 20 {
+			t.Fatal(err)
+		}
+	}
+}
+
 func sampleTraffic(t *testing.T, s *SingBox, tr *tracker.Tracker) {
 	t.Helper()
 	traffic, alive, count, err := s.GetUserTraffic(context.Background())

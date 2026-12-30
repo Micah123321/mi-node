@@ -54,9 +54,12 @@ func TestInstallerManualTransaction(t *testing.T) {
 	}
 	for _, scenario := range []string{"success", "inactive", "restart", "second-rename", "unresolved", "corrupt", "rollback-failed", "busy"} {
 		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
 			e := manualFixture(t)
 			state := filepath.Join(e.Dir, "state")
-			os.Mkdir(state, 0700)
+			if err := os.Mkdir(state, 0700); err != nil {
+				t.Fatal(err)
+			}
 			if scenario == "unresolved" || scenario == "rollback-failed" {
 				tx := updateagent.NewEngine()
 				tx.Dir = state
@@ -65,7 +68,9 @@ func TestInstallerManualTransaction(t *testing.T) {
 				}
 			}
 			if scenario == "corrupt" {
-				os.WriteFile(filepath.Join(state, "transaction.json"), []byte("{"), 0600)
+				if err := os.WriteFile(filepath.Join(state, "transaction.json"), []byte("{"), 0600); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if scenario == "busy" {
 				unlock, err := updateagent.Lock(e.Paths[0])
@@ -75,7 +80,7 @@ func TestInstallerManualTransaction(t *testing.T) {
 				defer unlock()
 			}
 			// Only the extracted upgrade functions run; paths and all service effects are injected.
-			script := "set -euo pipefail\n" + strings.ReplaceAll(text[start:end], "/etc/mi-node/update-agent", state) + `
+			script := "set -euo pipefail\n" + strings.ReplaceAll(text[start:end], "/etc/mi-node/update-agent", "${UPGRADE_STATE}") + `
 check_root() { :; }
 ensure_supported_init() { :; }
 detect_arch() { :; }
@@ -97,7 +102,13 @@ mv() {
 perform_upgrade
 `
 			cmd := exec.Command("bash", "-c", script)
-			cmd.Env = append(os.Environ(), "BINARY_PATH="+e.Paths[0], "CLI_PATH="+e.Paths[1], "RELEASE_VERSION=latest", "SCENARIO="+scenario)
+			// Keep shell startup files and temporary artifacts isolated per scenario.
+			cmd.Dir = e.Dir
+			cmd.Env = []string{
+				"PATH=" + os.Getenv("PATH"), "TMPDIR=" + e.Dir,
+				"BINARY_PATH=" + e.Paths[0], "CLI_PATH=" + e.Paths[1],
+				"UPGRADE_STATE=" + state, "RELEASE_VERSION=latest", "SCENARIO=" + scenario,
+			}
 			out, err := cmd.CombinedOutput()
 			success := scenario == "success" || scenario == "inactive"
 			if success != (err == nil) {

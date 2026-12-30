@@ -72,7 +72,7 @@ func TestProtocolReloadAnyTLSToMieru(t *testing.T) {
 					Egress:      config.EgressConfig{EnableDefaultRules: &disabled, PreferIPv4: &disabled},
 					CustomRoute: []map[string]any{{"ip_cidr": []string{"127.0.0.0/8"}, "outbound": "direct"}},
 				})
-				node := trafficTestNode(t)
+				node := dualTransportTestNode(t)
 				node.Protocol, node.ServerName = "anytls", "node.example.invalid"
 				users := childTestUsers(t)[:1]
 				echo := mieruEchoServer(t)
@@ -80,6 +80,11 @@ func TestProtocolReloadAnyTLSToMieru(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer s.Stop()
+				// Start registers process-wide QUIC stubs. Overlap only the two
+				// busy-port checks, keeping same-port UDP switches isolated.
+				if changePort {
+					t.Parallel()
+				}
 				if err := anyTLSExchange(s, node, users[0], echo); err != nil {
 					t.Fatalf("initial AnyTLS: %v", err)
 				}
@@ -87,7 +92,7 @@ func TestProtocolReloadAnyTLSToMieru(t *testing.T) {
 				next := *node
 				next.Protocol, next.Transport = "mieru", transport
 				if changePort {
-					next.ServerPort = trafficTestNode(t).ServerPort
+					next.ServerPort = dualTransportTestNode(t).ServerPort
 				}
 				invalid := next
 				invalid.Transport = "invalid"
@@ -163,7 +168,7 @@ func TestProtocolReloadAnyTLSToMieru(t *testing.T) {
 					}
 					previousPort := next.ServerPort
 					moved := next
-					moved.ServerPort = trafficTestNode(t).ServerPort
+					moved.ServerPort = dualTransportTestNode(t).ServerPort
 					if err := s.Reload(&moved, users, certManager.TLSCert()); err != nil {
 						t.Fatal(err)
 					}

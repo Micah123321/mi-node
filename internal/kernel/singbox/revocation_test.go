@@ -291,27 +291,18 @@ func TestRevocationSingBoxConcurrentNativeUsers(t *testing.T) {
 	if err := certManager.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	defer certManager.Stop()
+	t.Cleanup(certManager.Stop)
 	for _, protocol := range []string{"socks", "http", "vmess", "vless", "trojan", "shadowsocks", "anytls"} {
 		t.Run(protocol, func(t *testing.T) {
 			disabled := false
 			s := New(config.KernelConfig{Type: "singbox", ConfigDir: t.TempDir(), LogLevel: "error",
 				Egress:      config.EgressConfig{EnableDefaultRules: &disabled, PreferIPv4: &disabled},
 				CustomRoute: []map[string]any{{"ip_cidr": []string{"127.0.0.1/32"}, "outbound": "direct"}}})
-			node := trafficTestNode(t)
+			var node *model.NodeSpec
 			if protocol == "shadowsocks" {
-				// TCP port allocation alone does not exclude Windows UDP reservations.
-				for attempt := 0; ; attempt++ {
-					packet, err := net.ListenPacket("udp", fmt.Sprintf(":%d", node.ServerPort))
-					if err == nil {
-						_ = packet.Close()
-						break
-					}
-					if attempt == 20 {
-						t.Fatal(err)
-					}
-					node = trafficTestNode(t)
-				}
+				node = dualTransportTestNode(t)
+			} else {
+				node = trafficTestNode(t)
 			}
 			node.Protocol, node.ServerName, node.Cipher = protocol, "node.example.invalid", "aes-128-gcm"
 			if protocol == "trojan" || protocol == "anytls" {
@@ -322,6 +313,8 @@ func TestRevocationSingBoxConcurrentNativeUsers(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer s.Stop()
+			// Finish global registry setup in Start before parallel wire checks.
+			t.Parallel()
 			echo := mieruEchoServer(t)
 			revoked, closeRevoked, err := revocationNativeDial(s, users[0], echo)
 			if err != nil {

@@ -122,6 +122,7 @@ func TestAccessSegmentsMigrateLegacyAndPersistACK(t *testing.T) {
 }
 
 func TestAccessSegmentsPreserveCorruptData(t *testing.T) {
+	t.Parallel()
 	for _, target := range []string{"progress", "segment", "missing", "duplicate", "identity"} {
 		t.Run(target, func(t *testing.T) {
 			dir := t.TempDir()
@@ -233,6 +234,7 @@ func TestAccessSegmentsFailedACKReplaysAndExpiryCountsOnce(t *testing.T) {
 }
 
 func TestAccessSegmentsCapacityAndFailedAppend(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	s := durableAccessV2Service(t, dir, "http://127.0.0.1:1")
 	for i := 0; i < 513; i++ {
@@ -267,6 +269,7 @@ func TestAccessSegmentsCapacityAndFailedAppend(t *testing.T) {
 }
 
 func TestAccessSegmentsByteBudget(t *testing.T) {
+	t.Parallel()
 	s := accessVersionService(reportService(nil), 2)
 	entries := make([]access.Entry, maxAccessEntries)
 	for i := range entries {
@@ -293,6 +296,7 @@ func TestAccessSegmentsByteBudget(t *testing.T) {
 }
 
 func TestAccessPublishedProgressNeverReusesSequence(t *testing.T) {
+	t.Parallel()
 	for _, stage := range []string{"before-rename", "dir-open", "dir-sync", "dir-close"} {
 		t.Run(stage, func(t *testing.T) {
 			dir := t.TempDir()
@@ -363,6 +367,7 @@ func TestAccessPublishedProgressNeverReusesSequence(t *testing.T) {
 }
 
 func TestAccessPublishedACKAlignsBeforeRetry(t *testing.T) {
+	t.Parallel()
 	for _, version := range []int{1, 2} {
 		t.Run(fmt.Sprintf("v%d", version), func(t *testing.T) {
 			for _, stage := range []string{"dir-open", "dir-sync", "dir-close"} {
@@ -413,6 +418,7 @@ func TestAccessPublishedACKAlignsBeforeRetry(t *testing.T) {
 }
 
 func TestAccessMigrationPublishedFailureKeepsNewProgress(t *testing.T) {
+	t.Parallel()
 	for _, stage := range []string{"dir-open", "dir-sync", "dir-close"} {
 		t.Run(stage, func(t *testing.T) {
 			s := durableAccessV2Service(t, t.TempDir(), "http://127.0.0.1:1")
@@ -462,6 +468,7 @@ func writeLegacyAccessFixture(t *testing.T, path string, value accessSpool) {
 }
 
 func TestAccessLossHistorySurvivesAllEvictionPaths(t *testing.T) {
+	t.Parallel()
 	t.Run("capacity", func(t *testing.T) {
 		s := accessVersionService(reportService(nil), 2)
 		for i := 0; i < 513; i++ {

@@ -66,6 +66,7 @@ func TestCleanupOrphanedStages(t *testing.T) {
 func TestExecuteStageFailures(t *testing.T) {
 	for _, code := range []string{"checksum_mismatch", "size_mismatch", "arch_mismatch", "binary_version_mismatch", "backup_failed", "download_failed", "policy_disabled"} {
 		t.Run(code, func(t *testing.T) {
+			t.Parallel()
 			data := make([]byte, 64)
 			copy(data, []byte{127, 'E', 'L', 'F', 2, 1, 1})
 			machine := elf.EM_X86_64

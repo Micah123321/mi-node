@@ -174,6 +174,7 @@ func TestCorruptDetailSpoolDoesNotBlockNewBillingAndDeferredRecovers(t *testing.
 }
 
 func TestDeferredDetailsRespectByteBudget(t *testing.T) {
+	t.Parallel()
 	s := reportService(nil)
 	entries := make([]access.Entry, 10000)
 	domain := strings.Repeat("a", 63) + "." + strings.Repeat("b", 63) + "." + strings.Repeat("c", 63) + "." + strings.Repeat("d", 60)
@@ -271,6 +272,7 @@ func configureAccessFixture(s *Service, dropped int64) {
 }
 
 func TestAccessPendingLossTransfersOnlyWithDetailCommit(t *testing.T) {
+	t.Parallel()
 	for _, version := range []int{1, 2} {
 		t.Run(fmt.Sprintf("v%d", version), func(t *testing.T) {
 			for _, crashAt := range []string{"billing-prepare", "access-enqueue", "access-ack"} {
@@ -331,6 +333,7 @@ func TestAccessPendingLossTransfersOnlyWithDetailCommit(t *testing.T) {
 }
 
 func TestAccessReceiptSurvivesBillingACKFailureAndRestart(t *testing.T) {
+	t.Parallel()
 	for _, version := range []int{1, 2} {
 		t.Run(fmt.Sprintf("v%d", version), func(t *testing.T) {
 			for _, expired := range []bool{false, true} {
@@ -408,6 +411,7 @@ func TestAccessReceiptSurvivesBillingACKFailureAndRestart(t *testing.T) {
 }
 
 func TestAccessReceiptCoversDurableDeferredReplay(t *testing.T) {
+	t.Parallel()
 	for _, version := range []int{1, 2} {
 		t.Run(fmt.Sprintf("v%d", version), func(t *testing.T) {
 			dir := t.TempDir()
@@ -449,6 +453,7 @@ func TestAccessReceiptCoversDurableDeferredReplay(t *testing.T) {
 }
 
 func TestAccessInflightHeadDefersCapacityAdmission(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"count", "bytes"} {
 		t.Run(kind, func(t *testing.T) {
 			entered, release := make(chan struct{}), make(chan struct{})

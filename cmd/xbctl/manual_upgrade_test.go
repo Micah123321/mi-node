@@ -28,6 +28,7 @@ func manualFixture(t *testing.T) *updateagent.Engine {
 func TestManualUpgradeTransaction(t *testing.T) {
 	for _, scenario := range []string{"latest", "dev", "version", "second-rename", "restart", "download", "validation", "unresolved", "rollback-failed", "corrupt", "busy"} {
 		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
 			e := manualFixture(t)
 			held, downloaded, released := false, 0, false
 			lock := func(p string) (func(), error) {
@@ -47,7 +48,9 @@ func TestManualUpgradeTransaction(t *testing.T) {
 				}
 			}
 			if scenario == "corrupt" {
-				os.WriteFile(filepath.Join(e.Dir, "transaction.json"), []byte("{"), 0600)
+				if err := os.WriteFile(filepath.Join(e.Dir, "transaction.json"), []byte("{"), 0600); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if scenario == "second-rename" {
 				e.Rename = func(a, b string) error {

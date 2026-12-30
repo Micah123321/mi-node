@@ -11,6 +11,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/enfein/mieru/v3/apis/constant"
+	mieruModel "github.com/enfein/mieru/v3/apis/model"
+	"github.com/enfein/mieru/v3/pkg/appctl/appctlcommon"
+	pb "github.com/enfein/mieru/v3/pkg/appctl/appctlpb"
+	mieruCipher "github.com/enfein/mieru/v3/pkg/cipher"
 	mieruLog "github.com/enfein/mieru/v3/pkg/log"
 	"github.com/micah123321/mi-node/internal/config"
 	"github.com/micah123321/mi-node/internal/kernel"
@@ -22,6 +27,7 @@ import (
 	"github.com/sagernet/sing/common"
 	singM "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/service"
+	"google.golang.org/protobuf/proto"
 )
 
 func mieruEchoServer(t *testing.T) net.Addr {
@@ -90,13 +96,76 @@ func mieruExchange(s *SingBox, node *model.NodeSpec, user model.UserSpec, destin
 	return nil
 }
 
+// Mieru silently drops invalid first packets, leaving DialContext waiting for
+// its own 10s read deadline. Both transports count failed initial authentication
+// on the server. Keep this test serial: the counters and log callback are global.
+func assertMieruHandshake(t *testing.T, node *model.NodeSpec, user model.UserSpec, destination net.Addr, wantAccepted bool) {
+	t.Helper()
+	// Send the same CONNECT request as the native client, retaining the session
+	// so it can close immediately after the server reports rejection.
+	transport := pb.TransportProtocol(pb.TransportProtocol_value[node.Transport])
+	mux, err := appctlcommon.NewClientMuxFromProfile(&pb.ClientProfile{
+		ProfileName: proto.String("mieru-test"),
+		User:        &pb.User{Name: &user.UUID, Password: &user.UUID},
+		Servers: []*pb.ServerEndpoint{{
+			IpAddress:    proto.String("127.0.0.1"),
+			PortBindings: []*pb.PortBinding{{Port: proto.Int32(int32(node.ServerPort)), Protocol: &transport}},
+		}},
+	}, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mux.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	conn, err := mux.DialContext(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	var target mieruModel.NetAddrSpec
+	if err := target.From(destination); err != nil {
+		t.Fatal(err)
+	}
+	request := mieruModel.Request{Command: constant.Socks5ConnectCmd, DstAddr: target.AddrSpec}
+	attempts := mieruCipher.ServerIterateDecrypt.Load()
+	failures := mieruCipher.ServerFailedIterateDecrypt.Load()
+	if err := request.WriteToSocks5(conn); err != nil {
+		t.Fatal(err)
+	}
+	if wantAccepted {
+		deadline, _ := ctx.Deadline()
+		if err := conn.SetReadDeadline(deadline); err != nil {
+			t.Fatal(err)
+		}
+		var response mieruModel.Response
+		if err := response.ReadFromSocks5(conn); err != nil || response.Reply != constant.Socks5ReplySuccess {
+			t.Fatalf("handshake for authentication ID %d: reply=%d error=%v", user.ID, response.Reply, err)
+		}
+		return
+	}
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for mieruCipher.ServerFailedIterateDecrypt.Load() == failures {
+		select {
+		case <-ctx.Done():
+			t.Fatalf("no server rejection for authentication ID %d: %v", user.ID, ctx.Err())
+		case <-ticker.C:
+		}
+	}
+	if mieruCipher.ServerIterateDecrypt.Load()-attempts != mieruCipher.ServerFailedIterateDecrypt.Load()-failures {
+		t.Fatalf("removed authentication ID %d still connects", user.ID)
+	}
+}
+
 func TestMieruUsersFollowChildIdentityUpdates(t *testing.T) {
+	previous := mieruLog.StandardLogger().Callback
 	mieruLog.SetCallback(func(msg mieruLog.LogMessage) {
 		if strings.Contains(msg.Message, "ListenPacket() failed") {
 			t.Errorf("Mieru UDP listener error: %s", msg.Message)
 		}
 	})
-	t.Cleanup(func() { mieruLog.SetCallback(nil) })
+	t.Cleanup(func() { mieruLog.SetCallback(previous) })
 	for _, transport := range []string{"TCP", "UDP"} {
 		t.Run(transport, func(t *testing.T) {
 			users := childTestUsers(t)
@@ -130,9 +199,7 @@ func TestMieruUsersFollowChildIdentityUpdates(t *testing.T) {
 			}
 			assertRejected := func(user model.UserSpec) {
 				t.Helper()
-				if err := mieruExchange(s, node, user, echo); err == nil {
-					t.Fatalf("removed authentication ID %d still connects", user.ID)
-				}
+				assertMieruHandshake(t, node, user, echo, false)
 			}
 			assertAccepted(users[0])
 
@@ -141,6 +208,8 @@ func TestMieruUsersFollowChildIdentityUpdates(t *testing.T) {
 			}
 			assertAccepted(users[1])
 			assertAccepted(users[0])
+			// Prove the rejection probe itself works with this credential before removal.
+			assertMieruHandshake(t, node, users[1], echo, true)
 
 			if removed, err := s.RemoveUsers(users[1:2]); err != nil || removed != 1 {
 				t.Fatalf("remove child identity: removed=%d error=%v", removed, err)

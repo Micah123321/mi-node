@@ -82,6 +82,7 @@ func newAccessUpgradeFixture(t *testing.T) *accessUpgradeFixture {
 }
 
 func TestAccessUpgradeGateRequiresDurableOldAgentCommit(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name   string
 		change func(*accessUpgradeFixture)
@@ -213,6 +214,7 @@ func readLegacyAccessFixture(t *testing.T, path, identity string) accessSpool {
 }
 
 func TestAccessCandidateV1CommitsACKExpiryAndEviction(t *testing.T) {
+	t.Parallel()
 	for _, expired := range []bool{false, true} {
 		t.Run(fmt.Sprint(expired), func(t *testing.T) {
 			dir := t.TempDir()
@@ -341,6 +343,7 @@ func TestAccessCandidateRechecksCommitThenMigratesOnce(t *testing.T) {
 }
 
 func TestAccessCandidateV1PublishedWritesConfirmBeforeMigration(t *testing.T) {
+	t.Parallel()
 	for _, stage := range []string{"before-rename", "dir-open", "dir-sync", "dir-close"} {
 		t.Run(stage, func(t *testing.T) {
 			s := durableAccessVersionService(t, 1, t.TempDir(), "http://127.0.0.1:1")
@@ -396,6 +399,7 @@ func TestAccessNonLinuxKeepsCandidateV1(t *testing.T) {
 }
 
 func TestAccessCandidatePreservesLegacyByteCapacity(t *testing.T) {
+	t.Parallel()
 	s := durableAccessVersionService(t, 1, t.TempDir(), "http://127.0.0.1:1")
 	s.sink = &accessFixtureSink{}
 	path, identity, _ := s.accessSpoolLocation()
@@ -418,6 +422,7 @@ func TestAccessCandidatePreservesLegacyByteCapacity(t *testing.T) {
 }
 
 func TestAccessCandidateInterruptedMigrationKeepsCurrentV1(t *testing.T) {
+	t.Parallel()
 	s := durableAccessVersionService(t, 1, t.TempDir(), "http://127.0.0.1:1")
 	s.sink = &accessFixtureSink{}
 	for _, id := range []string{"acked-in-v1", "still-pending"} {

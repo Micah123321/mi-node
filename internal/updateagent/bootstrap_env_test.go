@@ -109,7 +109,11 @@ func assertBootstrapChildConfig(t *testing.T, configPath, environmentPath string
 	}
 	cmd := exec.Command(executable, "-test.run=^TestBootstrapEnvironmentChild$")
 	// Deliberately do not inherit os.Environ: this is a fresh service process.
-	cmd.Env = append(readBootstrapTestEnvironment(t, environmentPath), "BOOTSTRAP_TEST_CHILD=1", "BOOTSTRAP_TEST_CONFIG="+configPath)
+	// The helper is synchronous. Skip only the race detector's exit delay,
+	// keeping its diagnostics and nonzero exit on a detected race.
+	cmd.Env = append(readBootstrapTestEnvironment(t, environmentPath),
+		"BOOTSTRAP_TEST_CHILD=1", "BOOTSTRAP_TEST_CONFIG="+configPath, "GORACE=atexit_sleep_ms=0")
+	cmd.Stderr = os.Stderr
 	output, err := cmd.Output()
 	if err != nil {
 		t.Fatalf("isolated config load failed: %v", err)

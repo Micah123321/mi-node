@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -86,74 +87,80 @@ func assertDownloadError(t *testing.T, result Report) {
 }
 
 func TestDownloadExcludesTTFBAndWarmupAndHonorsByteBudget(t *testing.T) {
-	cfg := cloudflareConfig()
-	body := &downloadBody{remaining: cloudflareDownloadBytes + 1, pauseAfter: int64(cfg.ChunkBytes), pause: 10 * time.Millisecond}
-	var requests int
-	ctx := WithDownloadTransportForTesting(context.Background(), downloadRoundTripper(func(req *http.Request) (*http.Response, error) {
-		requests++
-		if req.Method != http.MethodGet || req.URL.String() != CloudflareDownloadURL || req.URL.User != nil || req.Body != nil {
-			t.Errorf("unexpected download request: %s %s", req.Method, req.URL)
+	synctest.Test(t, func(t *testing.T) {
+		cfg := cloudflareConfig()
+		body := &downloadBody{remaining: cloudflareDownloadBytes + 1, pauseAfter: int64(cfg.ChunkBytes), pause: 10 * time.Millisecond}
+		var requests int
+		ctx := WithDownloadTransportForTesting(context.Background(), downloadRoundTripper(func(req *http.Request) (*http.Response, error) {
+			requests++
+			if req.Method != http.MethodGet || req.URL.String() != CloudflareDownloadURL || req.URL.User != nil || req.Body != nil {
+				t.Errorf("unexpected download request: %s %s", req.Method, req.URL)
+			}
+			if req.Header.Get("Authorization") != "" || req.Header.Get("Cookie") != "" || req.Header.Get("Proxy-Authorization") != "" || len(req.URL.Query()) != 1 || req.Header.Get("Accept-Encoding") != "identity" {
+				t.Error("download contains credentials or compression")
+			}
+			if !wait(req.Context(), 700*time.Millisecond) {
+				return nil, req.Context().Err()
+			}
+			body.ctx = req.Context()
+			return downloadResponse(body), nil
+		}))
+		started := time.Now()
+		result := downloadRunner(t).measure(ctx, cfg)
+		if result.Error != nil || result.ProbeMethod != CloudflareDownloadV1 || result.BytesReceived != cfg.MaxBytes-int64(cfg.ChunkBytes) {
+			t.Fatalf("fast body result: %+v", result)
 		}
-		if req.Header.Get("Authorization") != "" || req.Header.Get("Cookie") != "" || req.Header.Get("Proxy-Authorization") != "" || len(req.URL.Query()) != 1 || req.Header.Get("Accept-Encoding") != "identity" {
-			t.Error("download contains credentials or compression")
+		if time.Since(started) < 700*time.Millisecond || result.DurationMS >= 350 || result.DurationMS <= 0 {
+			t.Fatalf("TTFB included or invalid body timing: %.3f ms", result.DurationMS)
 		}
-		if !wait(req.Context(), 700*time.Millisecond) {
-			return nil, req.Context().Err()
+		if requests != 1 || body.readBytes != cfg.MaxBytes || !body.closed {
+			t.Fatalf("wire budget or body lifecycle: requests=%d bytes=%d closed=%v", requests, body.readBytes, body.closed)
 		}
-		body.ctx = req.Context()
-		return downloadResponse(body), nil
-	}))
-	started := time.Now()
-	result := downloadRunner(t).measure(ctx, cfg)
-	if result.Error != nil || result.ProbeMethod != CloudflareDownloadV1 || result.BytesReceived != cfg.MaxBytes-int64(cfg.ChunkBytes) {
-		t.Fatalf("fast body result: %+v", result)
-	}
-	if time.Since(started) < 700*time.Millisecond || result.DurationMS >= 350 || result.DurationMS <= 0 {
-		t.Fatalf("TTFB included or invalid body timing: %.3f ms", result.DurationMS)
-	}
-	if requests != 1 || body.readBytes != cfg.MaxBytes || !body.closed {
-		t.Fatalf("wire budget or body lifecycle: requests=%d bytes=%d closed=%v", requests, body.readBytes, body.closed)
-	}
+	})
 }
 
 func TestDownloadHealthy10MbpsHasNoPacingPenalty(t *testing.T) {
-	body := &downloadBody{remaining: cloudflareDownloadBytes, bytesPerSecond: 10e6 / 8}
-	ctx := WithDownloadTransportForTesting(context.Background(), downloadRoundTripper(func(req *http.Request) (*http.Response, error) {
-		body.ctx = req.Context()
-		return downloadResponse(body), nil
-	}))
-	cfg := cloudflareConfig()
-	result := downloadRunner(t).measure(ctx, cfg)
-	if result.Error != nil {
-		t.Fatalf("healthy stream: %+v", result)
-	}
-	mbps := float64(result.BytesReceived) * 8 / (result.DurationMS * 1000)
-	if mbps < cfg.ThresholdMbps || mbps > 11 {
-		t.Fatalf("10 Mbps body measured as %.3f Mbps", mbps)
-	}
-	if !body.closed || body.readBytes > cfg.MaxBytes || body.readBytes != result.BytesReceived+int64(cfg.ChunkBytes) {
-		t.Fatalf("download budget: wire=%d result=%+v", body.readBytes, result)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		body := &downloadBody{remaining: cloudflareDownloadBytes, bytesPerSecond: 10e6 / 8}
+		ctx := WithDownloadTransportForTesting(context.Background(), downloadRoundTripper(func(req *http.Request) (*http.Response, error) {
+			body.ctx = req.Context()
+			return downloadResponse(body), nil
+		}))
+		cfg := cloudflareConfig()
+		result := downloadRunner(t).measure(ctx, cfg)
+		if result.Error != nil {
+			t.Fatalf("healthy stream: %+v", result)
+		}
+		mbps := float64(result.BytesReceived) * 8 / (result.DurationMS * 1000)
+		if mbps < cfg.ThresholdMbps || mbps > 11 {
+			t.Fatalf("10 Mbps body measured as %.3f Mbps", mbps)
+		}
+		if !body.closed || body.readBytes > cfg.MaxBytes || body.readBytes != result.BytesReceived+int64(cfg.ChunkBytes) {
+			t.Fatalf("download budget: wire=%d result=%+v", body.readBytes, result)
+		}
+	})
 }
 
 func TestDownloadSlowContinuousStreamUsesEightSecondWindow(t *testing.T) {
-	body := &downloadBody{remaining: cloudflareDownloadBytes, bytesPerSecond: 1e6 / 8}
-	ctx := WithDownloadTransportForTesting(context.Background(), downloadRoundTripper(func(req *http.Request) (*http.Response, error) {
-		body.ctx = req.Context()
-		return downloadResponse(body), nil
-	}))
-	started := time.Now()
-	result := downloadRunner(t).measure(ctx, cloudflareConfig())
-	if result.Error != nil {
-		t.Fatalf("continuous slow stream became unknown: %+v", result)
-	}
-	mbps := float64(result.BytesReceived) * 8 / (result.DurationMS * 1000)
-	if mbps < 0.7 || mbps > 1.2 || result.DurationMS < 7900 || result.DurationMS > 8500 || time.Since(started) > 12*time.Second {
-		t.Fatalf("8-second low sample: result=%+v mbps=%.3f elapsed=%v", result, mbps, time.Since(started))
-	}
-	if !body.closed || body.readBytes >= cloudflareDownloadBytes || body.ctx.Err() == nil {
-		t.Fatalf("sample cutoff did not cancel/close early: bytes=%d closed=%v", body.readBytes, body.closed)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		body := &downloadBody{remaining: cloudflareDownloadBytes, bytesPerSecond: 1e6 / 8}
+		ctx := WithDownloadTransportForTesting(context.Background(), downloadRoundTripper(func(req *http.Request) (*http.Response, error) {
+			body.ctx = req.Context()
+			return downloadResponse(body), nil
+		}))
+		started := time.Now()
+		result := downloadRunner(t).measure(ctx, cloudflareConfig())
+		if result.Error != nil {
+			t.Fatalf("continuous slow stream became unknown: %+v", result)
+		}
+		mbps := float64(result.BytesReceived) * 8 / (result.DurationMS * 1000)
+		if mbps < 0.7 || mbps > 1.2 || result.DurationMS < 7900 || result.DurationMS > 8500 || time.Since(started) > 12*time.Second {
+			t.Fatalf("8-second low sample: result=%+v mbps=%.3f elapsed=%v", result, mbps, time.Since(started))
+		}
+		if !body.closed || body.readBytes >= cloudflareDownloadBytes || body.ctx.Err() == nil {
+			t.Fatalf("sample cutoff did not cancel/close early: bytes=%d closed=%v", body.readBytes, body.closed)
+		}
+	})
 }
 
 func TestDownloadRejectsInvalidResponsesAndShortBodies(t *testing.T) {
@@ -199,19 +206,21 @@ func TestDownloadRejectsInvalidResponsesAndShortBodies(t *testing.T) {
 }
 
 func TestDownloadTimeoutWithoutBodyIsUnknown(t *testing.T) {
-	body := &downloadBody{stall: true}
-	ctx := WithDownloadTransportForTesting(context.Background(), downloadRoundTripper(func(req *http.Request) (*http.Response, error) {
-		body.ctx = req.Context()
-		return downloadResponse(body), nil
-	}))
-	cfg := cloudflareConfig()
-	cfg.TimeoutSeconds = 1
-	started := time.Now()
-	result := downloadRunner(t).measure(ctx, cfg)
-	assertDownloadError(t, result)
-	if result.BytesReceived != 0 || result.DurationMS != 0 || !body.closed || time.Since(started) > 1500*time.Millisecond {
-		t.Fatalf("no-body timeout: %+v closed=%v", result, body.closed)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		body := &downloadBody{stall: true}
+		ctx := WithDownloadTransportForTesting(context.Background(), downloadRoundTripper(func(req *http.Request) (*http.Response, error) {
+			body.ctx = req.Context()
+			return downloadResponse(body), nil
+		}))
+		cfg := cloudflareConfig()
+		cfg.TimeoutSeconds = 1
+		started := time.Now()
+		result := downloadRunner(t).measure(ctx, cfg)
+		assertDownloadError(t, result)
+		if result.BytesReceived != 0 || result.DurationMS != 0 || !body.closed || time.Since(started) > 1500*time.Millisecond {
+			t.Fatalf("no-body timeout: %+v closed=%v", result, body.closed)
+		}
+	})
 }
 
 func TestDownloadStalledSampleAndRealTimeoutRemainUnknown(t *testing.T) {
@@ -225,22 +234,24 @@ func TestDownloadStalledSampleAndRealTimeoutRemainUnknown(t *testing.T) {
 		{"late_burst_after_stall", 32768, false, 900 * time.Millisecond},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			body := &downloadBody{remaining: 262144 + tc.burst, stall: true, pauseAfter: 262144, pause: tc.pause}
-			ctx := WithDownloadTransportForTesting(context.Background(), downloadRoundTripper(func(req *http.Request) (*http.Response, error) {
-				body.ctx = req.Context()
-				return downloadResponse(body), nil
-			}))
-			cfg := cloudflareConfig()
-			if tc.timeout {
-				cfg.TimeoutSeconds = 1
-			} else {
-				cfg.SampleSeconds = 1
-			}
-			result := downloadRunner(t).measure(ctx, cfg)
-			assertDownloadError(t, result)
-			if !body.closed {
-				t.Fatal("stalled body leaked")
-			}
+			synctest.Test(t, func(t *testing.T) {
+				body := &downloadBody{remaining: 262144 + tc.burst, stall: true, pauseAfter: 262144, pause: tc.pause}
+				ctx := WithDownloadTransportForTesting(context.Background(), downloadRoundTripper(func(req *http.Request) (*http.Response, error) {
+					body.ctx = req.Context()
+					return downloadResponse(body), nil
+				}))
+				cfg := cloudflareConfig()
+				if tc.timeout {
+					cfg.TimeoutSeconds = 1
+				} else {
+					cfg.SampleSeconds = 1
+				}
+				result := downloadRunner(t).measure(ctx, cfg)
+				assertDownloadError(t, result)
+				if !body.closed {
+					t.Fatal("stalled body leaked")
+				}
+			})
 		})
 	}
 }
@@ -315,17 +326,21 @@ func (b *downloadCauseBody) Read(p []byte) (int, error) {
 }
 
 func TestDownloadSampleCutoffAcceptsTransportCause(t *testing.T) {
-	body := &downloadCauseBody{&downloadBody{remaining: cloudflareDownloadBytes, bytesPerSecond: 512 * 1024}}
-	ctx := WithDownloadTransportForTesting(context.Background(), downloadRoundTripper(func(req *http.Request) (*http.Response, error) {
-		body.ctx = req.Context()
-		return downloadResponse(body), nil
-	}))
-	cfg := cloudflareConfig()
-	cfg.SampleSeconds, cfg.TimeoutSeconds = 1, 3
-	result := downloadRunner(t).measure(ctx, cfg)
-	if result.Error != nil || result.BytesReceived == 0 || !body.closed || !errors.Is(context.Cause(body.ctx), errSampleWindow) {
-		t.Fatalf("successful sample cutoff rejected its transport cause: %+v", result)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		// Make the one-second cutoff land inside a 32 KiB read so the
+		// transport must return the cancellation cause to the probe.
+		body := &downloadCauseBody{&downloadBody{remaining: cloudflareDownloadBytes, bytesPerSecond: 500 * 1024}}
+		ctx := WithDownloadTransportForTesting(context.Background(), downloadRoundTripper(func(req *http.Request) (*http.Response, error) {
+			body.ctx = req.Context()
+			return downloadResponse(body), nil
+		}))
+		cfg := cloudflareConfig()
+		cfg.SampleSeconds, cfg.TimeoutSeconds = 1, 3
+		result := downloadRunner(t).measure(ctx, cfg)
+		if result.Error != nil || result.BytesReceived == 0 || !body.closed || !errors.Is(context.Cause(body.ctx), errSampleWindow) {
+			t.Fatalf("successful sample cutoff rejected its transport cause: %+v", result)
+		}
+	})
 }
 
 func TestDownloadHTTPBodySampleCutoffCancelsAndClosesStream(t *testing.T) {
@@ -377,84 +392,88 @@ func TestDownloadHTTPBodySampleCutoffCancelsAndClosesStream(t *testing.T) {
 }
 
 func TestDownloadCancellationSharesAndReleasesProcessSlot(t *testing.T) {
-	entered := make(chan struct{})
-	body := &downloadBody{stall: true}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ctx = WithDownloadTransportForTesting(ctx, downloadRoundTripper(func(req *http.Request) (*http.Response, error) {
-		body.ctx = req.Context()
-		close(entered)
-		return downloadResponse(body), nil
-	}))
-	done := make(chan Report, 1)
-	go func() { done <- downloadRunner(t).measure(ctx, cloudflareConfig()) }()
-	select {
-	case <-entered:
-	case <-time.After(time.Second):
-		t.Fatal("download never started")
-	}
-	other := NewRunner(testAPI{upload: func(context.Context, string, bool, []byte) (int64, error) {
-		t.Error("legacy upload overlapped download")
-		return 0, nil
-	}}, nil).measure(context.Background(), probeConfig())
-	if other.Error == nil {
-		t.Fatal("shared slot admitted overlapping legacy probe")
-	}
-	cancel()
-	select {
-	case result := <-done:
-		assertDownloadError(t, result)
-		if !body.closed {
-			t.Fatal("cancel did not close body")
+	synctest.Test(t, func(t *testing.T) {
+		entered := make(chan struct{})
+		body := &downloadBody{stall: true}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		ctx = WithDownloadTransportForTesting(ctx, downloadRoundTripper(func(req *http.Request) (*http.Response, error) {
+			body.ctx = req.Context()
+			close(entered)
+			return downloadResponse(body), nil
+		}))
+		done := make(chan Report, 1)
+		go func() { done <- downloadRunner(t).measure(ctx, cloudflareConfig()) }()
+		select {
+		case <-entered:
+		case <-time.After(time.Second):
+			t.Fatal("download never started")
 		}
-	case <-time.After(time.Second):
-		t.Fatal("download ignored cancellation")
-	}
-	next := NewRunner(testAPI{upload: func(_ context.Context, _ string, _ bool, p []byte) (int64, error) { return int64(len(p)), nil }}, nil).measure(context.Background(), probeConfig())
-	if next.Error != nil {
-		t.Fatalf("slot leaked: %+v", next)
-	}
+		other := NewRunner(testAPI{upload: func(context.Context, string, bool, []byte) (int64, error) {
+			t.Error("legacy upload overlapped download")
+			return 0, nil
+		}}, nil).measure(context.Background(), probeConfig())
+		if other.Error == nil {
+			t.Fatal("shared slot admitted overlapping legacy probe")
+		}
+		cancel()
+		select {
+		case result := <-done:
+			assertDownloadError(t, result)
+			if !body.closed {
+				t.Fatal("cancel did not close body")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("download ignored cancellation")
+		}
+		next := NewRunner(testAPI{upload: func(_ context.Context, _ string, _ bool, p []byte) (int64, error) { return int64(len(p)), nil }}, nil).measure(context.Background(), probeConfig())
+		if next.Error != nil {
+			t.Fatalf("slot leaked: %+v", next)
+		}
+	})
 }
 
 func TestRunnerNewMethodUnknownRetainsAuthoritativeBlock(t *testing.T) {
-	cfg := cloudflareConfig()
-	cfg.State = State{Suspended: true, BlockService: true}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ctx = WithDownloadTransportForTesting(ctx, downloadRoundTripper(func(req *http.Request) (*http.Response, error) {
-		r := downloadResponse(&downloadBody{ctx: req.Context()})
-		r.StatusCode = 403
-		return r, nil
-	}))
-	states := make(chan State, 8)
-	var reports atomic.Int32
-	api := testAPI{
-		config: func(context.Context) (Config, error) { return cfg, nil },
-		upload: func(context.Context, string, bool, []byte) (int64, error) {
-			t.Error("download fell back to upload")
-			return 0, nil
-		},
-		report: func(_ context.Context, result Report) (State, error) {
-			assertDownloadError(t, result)
-			reports.Add(1)
-			return cfg.State, nil
-		},
-	}
-	done := make(chan struct{})
-	go func() { fastRunner(api, func(s State) { states <- s }).Run(ctx); close(done) }()
-	for range 3 {
-		select {
-		case state := <-states:
-			if !state.BlockService || !state.Suspended {
-				t.Errorf("unknown cleared block: %+v", state)
-			}
-		case <-time.After(time.Second):
-			t.Fatal("runner policy polling stalled")
+	synctest.Test(t, func(t *testing.T) {
+		cfg := cloudflareConfig()
+		cfg.State = State{Suspended: true, BlockService: true}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		ctx = WithDownloadTransportForTesting(ctx, downloadRoundTripper(func(req *http.Request) (*http.Response, error) {
+			r := downloadResponse(&downloadBody{ctx: req.Context()})
+			r.StatusCode = 403
+			return r, nil
+		}))
+		states := make(chan State, 8)
+		var reports atomic.Int32
+		api := testAPI{
+			config: func(context.Context) (Config, error) { return cfg, nil },
+			upload: func(context.Context, string, bool, []byte) (int64, error) {
+				t.Error("download fell back to upload")
+				return 0, nil
+			},
+			report: func(_ context.Context, result Report) (State, error) {
+				assertDownloadError(t, result)
+				reports.Add(1)
+				return cfg.State, nil
+			},
 		}
-	}
-	cancel()
-	<-done
-	if reports.Load() != 1 {
-		t.Fatalf("duplicate lease ran again: %d", reports.Load())
-	}
+		done := make(chan struct{})
+		go func() { fastRunner(api, func(s State) { states <- s }).Run(ctx); close(done) }()
+		for range 3 {
+			select {
+			case state := <-states:
+				if !state.BlockService || !state.Suspended {
+					t.Errorf("unknown cleared block: %+v", state)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("runner policy polling stalled")
+			}
+		}
+		cancel()
+		<-done
+		if reports.Load() != 1 {
+			t.Fatalf("duplicate lease ran again: %d", reports.Load())
+		}
+	})
 }

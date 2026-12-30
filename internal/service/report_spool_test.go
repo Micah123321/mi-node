@@ -154,6 +154,7 @@ func TestZeroByteSpoolsResumeAndPreservePendingSegments(t *testing.T) {
 }
 
 func TestSpoolCorruptionAndIdentityPreserved(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	s := durableService(t, dir, "https://panel.example")
 	s.tracker.Process(map[int][2]int64{1: {100, 20}}, nil, 0)
@@ -188,18 +189,30 @@ func TestSpoolCorruptionAndIdentityPreserved(t *testing.T) {
 		t.Fatal(err)
 	}
 	valid.Batches[0].Traffic[1] = [2]int64{999, 20}
-	tampered, _ := json.Marshal(valid)
-	for _, data := range [][]byte{[]byte("{"), tampered} {
-		if err := os.WriteFile(path, data, 0600); err != nil {
+	tampered, err := json.Marshal(valid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		data []byte
+		want string
+	}{
+		{[]byte("{"), "decode report spool"},
+		{tampered, "checksum mismatch"},
+	} {
+		if err := os.WriteFile(path, tc.data, 0600); err != nil {
 			t.Fatal(err)
 		}
 		fresh := durableService(t, dir, s.cfg.Panel.URL)
-		if err := fresh.Run(context.Background()); err == nil {
-			t.Fatal("corrupt spool accepted")
+		// Machine children share the orchestrator's bandwidth runner. This keeps
+		// Run's billing recovery path without the unrelated 0–30s startup jitter.
+		fresh.cfg.Panel.MachineID = 1
+		if err := fresh.Run(context.Background()); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("Run returned %v, want %q", err, tc.want)
 		}
-		got, _ := os.ReadFile(path)
-		if string(got) != string(data) {
-			t.Fatal("corrupt spool modified")
+		got, err := os.ReadFile(path)
+		if err != nil || string(got) != string(tc.data) {
+			t.Fatalf("corrupt spool modified or unreadable: %v", err)
 		}
 	}
 }

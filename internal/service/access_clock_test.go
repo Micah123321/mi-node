@@ -75,6 +75,7 @@ func TestAccessClockRollbackRestoresDeferredWithoutBilling(t *testing.T) {
 }
 
 func TestAccessClockRollbackMixedBillingRestart(t *testing.T) {
+	t.Parallel()
 	for _, version := range []int{1, 2} {
 		t.Run(fmt.Sprintf("v%d", version), func(t *testing.T) {
 			dir := t.TempDir()
@@ -226,6 +227,7 @@ func (k *clockStartupKernel) Start(n *model.NodeSpec, users []model.UserSpec, ce
 }
 
 func TestAccessClockRollbackServiceRun(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfg := &config.Config{Kernel: config.KernelConfig{Type: "singbox", ConfigDir: dir}, Cert: config.CertConfig{CertMode: "none", CertDir: dir}}
 	cfg.Panel.NodeID = 394

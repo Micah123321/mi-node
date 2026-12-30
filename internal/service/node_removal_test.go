@@ -39,6 +39,7 @@ func (s *removalSource) Initial(context.Context, func() map[string]interface{}, 
 }
 
 func TestRemovedNodeRetiresOnStartupAndWithConnectedWS(t *testing.T) {
+	t.Parallel()
 	for _, deletedAtStart := range []bool{true, false} {
 		t.Run(fmt.Sprint(deletedAtStart), func(t *testing.T) {
 			var deleted atomic.Bool
