@@ -1,9 +1,12 @@
 package service
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -11,8 +14,36 @@ import (
 	"github.com/micah123321/mi-node/internal/config"
 	"github.com/micah123321/mi-node/internal/limiter"
 	"github.com/micah123321/mi-node/internal/model"
+	"github.com/micah123321/mi-node/internal/nlog"
 	"github.com/micah123321/mi-node/internal/trafficlimit"
 )
+
+func TestTrafficLimitRecoveryWarnsOnce(t *testing.T) {
+	for _, data := range []string{"", `{"used":`} {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "traffic-limit-state.json"), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var logs bytes.Buffer
+		nlog.Init(&logs, slog.LevelWarn, false)
+		t.Cleanup(func() { nlog.Init(os.Stdout, slog.LevelInfo, true) })
+		cfg := &config.Config{Kernel: config.KernelConfig{Type: "singbox", ConfigDir: dir}}
+		s := newService(cfg, nil)
+		s.kernel = &fakeDebugKernel{}
+		s.trackAndEnforce(context.Background()) // Machine mode may still be waiting for its snapshot.
+		node := &model.NodeSpec{TrafficLimit: &model.TrafficLimitSpec{Enabled: true, Limit: 100, CurrentUsed: 40}}
+		for i := 0; i < 3; i++ {
+			s.configureTrafficLimit(node)
+			s.trackAndEnforce(context.Background())
+		}
+		if s.runBlocked() || s.trafficLimit.Snapshot().Used != 40 {
+			t.Fatalf("recovery failed: %+v", s.trafficLimit.Snapshot())
+		}
+		if got := logs.String(); strings.Count(got, "WARN") != 1 || !strings.Contains(got, "rebuild from panel configuration") || !strings.Contains(got, "traffic-limit-state.json") {
+			t.Fatalf("expected only the startup recovery warning for %q, got %q", data, got)
+		}
+	}
+}
 
 func TestEnsureTLSCertificateAutoSelfSigned(t *testing.T) {
 	tmpDir := t.TempDir()

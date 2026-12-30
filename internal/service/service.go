@@ -239,6 +239,10 @@ func newService(cfg *config.Config, cp controlplane.ControlPlane) *Service {
 
 	l := limiter.New()
 	st := limiter.NewSpeedTracker(l)
+	quota := trafficlimit.New(filepath.Join(cfg.Kernel.ConfigDir, "traffic-limit-state.json"), time.Now)
+	if warning := quota.TakeRecoveryWarning(); warning != nil {
+		nlog.Core().Warn("recovered from invalid legacy traffic limit state without a checkpoint, will rebuild from panel configuration", "reason", warning)
+	}
 
 	return &Service{
 		cfg:             cfg,
@@ -246,7 +250,7 @@ func newService(cfg *config.Config, cp controlplane.ControlPlane) *Service {
 		sink:            cp,
 		kernel:          k,
 		tracker:         tracker.New(),
-		trafficLimit:    trafficlimit.New(filepath.Join(cfg.Kernel.ConfigDir, "traffic-limit-state.json"), time.Now),
+		trafficLimit:    quota,
 		limiter:         l,
 		speedTracker:    st,
 		cert:            certMgr,

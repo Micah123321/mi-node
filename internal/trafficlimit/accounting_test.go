@@ -504,6 +504,64 @@ func TestAccountingCheckpointRecoversInterruptedSave(t *testing.T) {
 	}
 }
 
+func TestAccountingRecoverLegacyStateWithoutCheckpoint(t *testing.T) {
+	for _, tc := range []struct{ name, data, reason string }{
+		{"empty", "", "empty"},
+		{"whitespace", " \r\n\t", "empty"},
+		{"truncated", `{"used":99,"suspended":`, "corrupt"},
+		{"invalid-field", `{"used":99,"suspended":"yes"}`, "corrupt"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, cfg := newAccountingTestManager(t)
+			if err := os.WriteFile(m.path, []byte(tc.data), 0600); err != nil {
+				t.Fatal(err)
+			}
+			m = New(m.path, m.now)
+			if !m.CanRun() || !m.dirty || m.state != (State{}) {
+				t.Fatalf("expected empty runnable state awaiting panel config: %+v, error=%v", m.state, m.loadErr)
+			}
+			if warning := m.TakeRecoveryWarning(); warning == nil || !strings.Contains(warning.Error(), tc.reason) || m.TakeRecoveryWarning() != nil {
+				t.Fatalf("expected one %s warning, got %v", tc.reason, warning)
+			}
+			if _, err := m.CheckReset(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := m.AddTraffic(0, 0); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(m.path + ".accounting"); !os.IsNotExist(err) {
+				t.Fatalf("unexpected checkpoint before first panel snapshot: %v", err)
+			}
+
+			cfg.AccountingMode, cfg.CurrentUsed = AccountingModeBidirectional, 40
+			configureAccountingTest(t, m, cfg, ActionNone, 40)
+			want := State{AccountingMode: cfg.AccountingMode, Used: 40, LastResetAt: cfg.LastResetAt, NextResetAt: cfg.NextResetAt, Timezone: cfg.Timezone}
+			var state State
+			var checkpoint accountingCheckpoint
+			for path, dst := range map[string]any{m.path: &state, m.path + ".accounting": &checkpoint} {
+				data, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := json.Unmarshal(data, dst); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !m.CanRun() || state != want || checkpoint != (accountingCheckpoint{Version: 1, State: want}) {
+				t.Fatalf("invalid rebuilt state=%+v checkpoint=%+v", state, checkpoint)
+			}
+			if _, err := m.AddTraffic(2, 3); err != nil {
+				t.Fatal(err)
+			}
+			m = New(m.path, m.now)
+			if !m.CanRun() || m.TakeRecoveryWarning() != nil || m.Snapshot().Used != 50 {
+				t.Fatalf("unexpected restart: %+v error=%v", m.Snapshot(), m.loadErr)
+			}
+			configureAccountingTest(t, m, cfg, ActionNone, 50)
+		})
+	}
+}
+
 func TestAccountingInvalidRecoveryPreservesFiles(t *testing.T) {
 	for _, failure := range []string{"pending-legacy-rewrite", "pending-legacy-rewrite-equals-target", "corrupt-checkpoint", "unsupported-checkpoint"} {
 		t.Run(failure, func(t *testing.T) {

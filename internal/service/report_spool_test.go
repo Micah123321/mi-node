@@ -104,6 +104,55 @@ func TestSpoolShutdownRecoveryLostResponseAndTail(t *testing.T) {
 	}
 }
 
+func TestZeroByteSpoolsResumeAndPreservePendingSegments(t *testing.T) {
+	dir := t.TempDir()
+	s := durableAccessV2Service(t, dir, "https://panel.example")
+	billingPath, _, err := s.spoolLocation()
+	if err != nil {
+		t.Fatal(err)
+	}
+	accessPath, _, err := s.accessSpoolLocation()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{billingPath, accessPath} {
+		if err := os.WriteFile(path, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.loadBillingQueue(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.enqueueAccessReport(segmentTestReport("new-detail")); err != nil {
+		t.Fatal(err)
+	}
+	s.tracker.Process(map[int][2]int64{1: {100, 20}}, nil, 0)
+	if err := s.prepareReport(); err != nil {
+		t.Fatal(err)
+	}
+	restored := durableAccessV2Service(t, dir, s.cfg.Panel.URL)
+	if err := restored.loadBillingQueue(); err != nil {
+		t.Fatal(err)
+	}
+	if restored.pendingReport == nil || restored.pendingReport.ReportID != s.pendingReport.ReportID || restored.pendingReport.Traffic[1] != [2]int64{100, 20} {
+		t.Fatalf("new billing batch did not survive restart: %+v", restored.pendingReport)
+	}
+	if err := restored.loadAccessSpoolLocked(); err != nil || len(restored.accessQueue) != 1 || restored.accessQueue[0].ReportID != "new-detail" {
+		t.Fatalf("new detail did not survive restart: %v, %v", restored.accessQueue, err)
+	}
+
+	if err := os.WriteFile(accessPath, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	fresh := durableAccessV2Service(t, dir, s.cfg.Panel.URL)
+	if err := fresh.loadAccessSpoolLocked(); err == nil {
+		t.Fatal("accepted empty progress despite pending segment")
+	}
+	if data, err := os.ReadFile(accessBatchPath(accessPath, 0)); err != nil || len(data) == 0 {
+		t.Fatalf("lost pending segment: %v", err)
+	}
+}
+
 func TestSpoolCorruptionAndIdentityPreserved(t *testing.T) {
 	dir := t.TempDir()
 	s := durableService(t, dir, "https://panel.example")

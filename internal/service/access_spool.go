@@ -189,7 +189,17 @@ func (s *Service) loadAccessSpoolLocked() error {
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		if err == nil {
+		if err == nil && len(data) == 0 {
+			// A lost v2 progress file must not turn live segments into cleanup candidates.
+			entries, dirErr := os.ReadDir(path + ".d")
+			if dirErr != nil && !errors.Is(dirErr, os.ErrNotExist) {
+				return dirErr
+			}
+			if len(entries) != 0 {
+				return fmt.Errorf("empty access progress with possible pending segments in %s.d (preserved)", path)
+			}
+			nlog.Core().Warn("zero-byte access spool, no details can be recovered", "path", path)
+		} else if err == nil {
 			missing = false
 			var header struct {
 				Version int `json:"version"`
@@ -506,7 +516,8 @@ func (s *Service) loadAccessSourcesLocked() error {
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		if err == nil {
+		// Match loadReportSpool: a zero-byte file has no replay sources.
+		if err == nil && len(data) > 0 {
 			var v reportSpool
 			if err := json.Unmarshal(data, &v); err != nil {
 				return err

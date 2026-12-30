@@ -1,6 +1,7 @@
 package trafficlimit
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -81,6 +82,7 @@ type Manager struct {
 	cfg              Config
 	state            State
 	loadErr          error
+	recoveryWarning  error
 	persisted        *State
 	dirty            bool
 	legacyCheckpoint *State
@@ -94,6 +96,15 @@ func New(path string, now func() time.Time) *Manager {
 	m := &Manager{path: path, now: now, writeFile: writeAccountingFile}
 	m.loadErr = m.load()
 	return m
+}
+
+// TakeRecoveryWarning returns and clears the nonfatal startup warning.
+func (m *Manager) TakeRecoveryWarning() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	warning := m.recoveryWarning
+	m.recoveryWarning = nil
+	return warning
 }
 
 func (m *Manager) Configure(cfg Config) (Action, error) {
@@ -357,7 +368,15 @@ func (m *Manager) load() error {
 		if os.IsNotExist(err) {
 			return nil
 		}
-		return err
+		// Without a checkpoint, discard even partially decoded legacy fields.
+		m.state = State{}
+		m.dirty = true
+		if len(bytes.TrimSpace(data)) == 0 {
+			m.recoveryWarning = fmt.Errorf("empty legacy state file %s", m.path)
+		} else {
+			m.recoveryWarning = fmt.Errorf("corrupt legacy state file %s: %w", m.path, err)
+		}
+		return nil
 	}
 
 	persisted := state
@@ -389,7 +408,8 @@ func (m *Manager) load() error {
 }
 
 func (m *Manager) retrySaveLocked() error {
-	if !m.dirty {
+	// A tick can precede the first panel snapshot. Never checkpoint a blank recovery state.
+	if !m.dirty || m.state.AccountingMode == "" {
 		return nil
 	}
 	return m.save()

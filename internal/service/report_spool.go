@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/micah123321/mi-node/internal/controlplane"
+	"github.com/micah123321/mi-node/internal/nlog"
 )
 
 // Only accounting data is persisted; credentials and transient metrics never enter the spool.
@@ -87,6 +88,12 @@ func (s *Service) loadReportSpool() error {
 	}
 	if err != nil {
 		return fmt.Errorf("read report spool: %w", err)
+	}
+	if len(data) == 0 {
+		// No batch or ID can be replayed. Leave the file until the next atomic checkpoint.
+		nlog.Core().Warn("zero-byte report spool, pending billing data cannot be recovered", "path", path)
+		s.spoolLoaded = true
+		return nil
 	}
 	var v reportSpool
 	if err := json.Unmarshal(data, &v); err != nil {
