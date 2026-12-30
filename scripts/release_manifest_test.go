@@ -199,8 +199,9 @@ func TestWorkflowYAMLAndReleaseGates(t *testing.T) {
 	jobs := workflow["jobs"].(map[string]any)
 	release := jobs["release"].(map[string]any)
 	build := jobs["build"].(map[string]any)
-	if !reflect.DeepEqual(release["needs"], []any{"test", "version", "build"}) || !reflect.DeepEqual(build["needs"], []any{"test", "version"}) {
-		t.Fatal("release is not gated by tests and versioned builds")
+	buildDocker := jobs["build-docker"].(map[string]any)
+	if !reflect.DeepEqual(release["needs"], []any{"test", "build"}) || build["needs"] != nil || !reflect.DeepEqual(buildDocker["needs"], []any{"test", "build"}) {
+		t.Fatal("release and docker must be gated by parallel test and build jobs")
 	}
 	if release["if"] != "github.event_name == 'push' || github.event_name == 'workflow_dispatch'" {
 		t.Fatal("release must cover all push branches and exclude PRs")
@@ -231,10 +232,17 @@ func TestWorkflowYAMLAndReleaseGates(t *testing.T) {
 	if fixedIndex < 0 || devIndex <= fixedIndex {
 		t.Fatal("missing ordered fixed publication and dev sync steps")
 	}
+	buildStepFound := false
 	for _, entry := range build["steps"].([]any) {
 		step := entry.(map[string]any)
-		if step["name"] == "Build" && step["env"].(map[string]any)["VERSION"] != "${{ needs.version.outputs.version }}" {
-			t.Fatal("compatibility binaries must embed the fixed VERSION")
+		if step["name"] == "Build Linux binaries in parallel" {
+			buildStepFound = true
+			if step["env"].(map[string]any)["VERSION"] != "${{ steps.version.outputs.version }}" {
+				t.Fatal("compatibility binaries must embed the fixed VERSION")
+			}
 		}
+	}
+	if !buildStepFound {
+		t.Fatal("missing parallel Linux build step")
 	}
 }

@@ -1,0 +1,7 @@
+# CI supplies the Linux amd64 binary from the build matrix.
+FROM alpine:3.20
+RUN apk add --no-cache ca-certificates tzdata iputils
+WORKDIR /etc/mi-node
+COPY --chmod=0755 mi-node-linux-amd64 /usr/local/bin/mi-node
+ENTRYPOINT ["mi-node"]
+CMD ["-c", "/etc/mi-node/config.yml"]
