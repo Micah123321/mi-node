@@ -27,11 +27,26 @@ func trafficTestNode(t *testing.T) *model.NodeSpec {
 func dualTransportTestNode(t *testing.T) *model.NodeSpec {
 	t.Helper()
 	for attempt := 0; ; attempt++ {
-		node := trafficTestNode(t)
-		packet, err := net.ListenUDP("udp", &net.UDPAddr{Port: node.ServerPort})
+		// Windows may reserve hundreds of consecutive ports for only one
+		// transport. Alternate which allocator picks the ephemeral port.
+		if attempt%2 == 1 {
+			node := trafficTestNode(t)
+			if packet, err := net.ListenUDP("udp", &net.UDPAddr{Port: node.ServerPort}); err == nil {
+				_ = packet.Close()
+				return node
+			}
+			continue
+		}
+		packet, err := net.ListenUDP("udp", &net.UDPAddr{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		port := packet.LocalAddr().(*net.UDPAddr).Port
+		listener, err := net.ListenTCP("tcp", &net.TCPAddr{Port: port})
+		_ = packet.Close()
 		if err == nil {
-			_ = packet.Close()
-			return node
+			_ = listener.Close()
+			return &model.NodeSpec{Protocol: "vless", ServerPort: port}
 		}
 		if attempt == 20 {
 			t.Fatal(err)

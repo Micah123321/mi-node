@@ -12,6 +12,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing/common/buf"
+	"github.com/sagernet/sing/common/bufio"
 	singM "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"golang.org/x/time/rate"
@@ -279,8 +280,11 @@ func (t *ConnTracker) ClearGlobalDevices() {
 func (t *ConnTracker) RoutedConnection(
 	ctx context.Context, conn net.Conn,
 	metadata adapter.InboundContext,
-	_ adapter.Rule, _ adapter.Outbound,
+	_ adapter.Rule, outbound adapter.Outbound,
 ) net.Conn {
+	if t.access.Enabled() && canSniffAccess(outbound, &metadata) {
+		conn = sniffAccessStream(ctx, conn, &metadata)
+	}
 	uuid := metadata.User
 	sourceIP := metadata.Source.Addr.String()
 
@@ -309,9 +313,11 @@ func (t *ConnTracker) RoutedConnection(
 		lim = (*slf)(uuid)
 	}
 
+	flow, directPort := t.newAccessFlow(uid, metadata, "tcp", outbound)
 	tracked := &trackedConn{
 		Conn:       conn,
-		accessFlow: t.access.NewFlow(uid, accessTarget(metadata, "tcp")),
+		accessFlow: flow,
+		directPort: directPort,
 		tracker:    t,
 		us:         us,
 		account:    account,
@@ -336,7 +342,7 @@ func (t *ConnTracker) RoutedConnection(
 func (t *ConnTracker) RoutedPacketConnection(
 	ctx context.Context, conn N.PacketConn,
 	metadata adapter.InboundContext,
-	_ adapter.Rule, _ adapter.Outbound,
+	_ adapter.Rule, outbound adapter.Outbound,
 ) N.PacketConn {
 	uuid := metadata.User
 	sourceIP := metadata.Source.Addr.String()
@@ -366,9 +372,11 @@ func (t *ConnTracker) RoutedPacketConnection(
 		lim = (*slf)(uuid)
 	}
 
+	flow, directPort := t.newAccessFlow(uid, metadata, "udp", outbound)
 	tracked := &trackedPacketConn{
 		PacketConn: conn,
-		accessFlow: t.access.NewFlow(uid, access.Target{Network: "udp"}),
+		accessFlow: flow,
+		directPort: directPort,
 		tracker:    t,
 		us:         us,
 		account:    account,
@@ -379,6 +387,9 @@ func (t *ConnTracker) RoutedPacketConnection(
 		sourceIP:   sourceIP,
 		limiter:    lim,
 		ctx:        ctx,
+	}
+	if canSniffAccess(outbound, &metadata) {
+		tracked.sniffDest.Store(&quicSniffState{dest: metadata.Destination})
 	}
 	us.refs++
 	t.packetMap[connID] = tracked
@@ -763,6 +774,7 @@ func (r *RateLimitedReadCloser) Read(b []byte) (int, error) {
 type trackedConn struct {
 	net.Conn
 	accessFlow *access.Flow
+	directPort uint16
 	tracker    *ConnTracker
 	account    *userStats
 	us         *userStats // auth identity byte counters
@@ -907,7 +919,9 @@ func (c *trackedConn) WriterReplaceable() bool { return true }
 
 type trackedPacketConn struct {
 	N.PacketConn
+	sniffDest  atomic.Pointer[quicSniffState]
 	accessFlow *access.Flow
+	directPort uint16
 	tracker    *ConnTracker
 	account    *userStats
 	us         *userStats
@@ -924,55 +938,58 @@ type trackedPacketConn struct {
 func (c *trackedPacketConn) ReadPacket(buffer *buf.Buffer) (singM.Socksaddr, error) {
 	dest, err := c.PacketConn.ReadPacket(buffer)
 	if err == nil {
-		n := int64(buffer.Len())
-		c.accessFlow.AddTo(packetAccessTarget(dest), n, 0)
-		if c.us != nil {
-			c.tracker.countTraffic(c.us, c.userID, n, true) // 从入站读取 = 用户上传
-		}
-		if c.limiter != nil {
-			// Non-blocking rate limiting with context cancellation
-			if !c.limiter.AllowN(time.Now(), int(n)) {
-				resv := c.limiter.ReserveN(time.Now(), int(n))
-				if delay := resv.Delay(); delay > 0 {
-					timer := time.NewTimer(delay)
-					defer timer.Stop()
-					select {
-					case <-timer.C:
-						// Tokens available
-					case <-c.ctx.Done():
-						resv.Cancel()
-						return dest, c.ctx.Err()
-					}
-				}
-			}
-		}
+		err = c.onPacketRead(buffer, dest)
 	}
 	return dest, err
 }
 
+func (c *trackedPacketConn) onPacketRead(buffer *buf.Buffer, dest singM.Socksaddr) error {
+	n := int64(buffer.Len())
+	if c.accessFlow != nil && c.tracker.access.Enabled() {
+		c.sniffAccessPacket(buffer.Bytes(), dest)
+		c.accessFlow.AddTo(packetAccessTarget(dest), n, 0)
+	}
+	if c.us != nil {
+		c.tracker.countTraffic(c.us, c.userID, n, true)
+	}
+	return c.waitPacket(n)
+}
+
+// TUIC returns the reassembled datagram directly. Keep the native waiter and
+// its read options so the copy loop doesn't impose its default buffer size.
+func (c *trackedPacketConn) CreateReadWaiter() (N.PacketReadWaiter, bool) {
+	waiter, ok := bufio.CreatePacketReadWaiter(c.PacketConn)
+	if !ok {
+		return nil, false
+	}
+	return &trackedPacketReadWaiter{waiter, c}, true
+}
+
+type trackedPacketReadWaiter struct {
+	N.PacketReadWaiter
+	conn *trackedPacketConn
+}
+
+func (w *trackedPacketReadWaiter) WaitReadPacket() (*buf.Buffer, singM.Socksaddr, error) {
+	buffer, dest, err := w.PacketReadWaiter.WaitReadPacket()
+	if err != nil {
+		return nil, dest, err
+	}
+	if err := w.conn.onPacketRead(buffer, dest); err != nil {
+		buffer.Release() // The copy loop takes ownership only on success.
+		return nil, dest, err
+	}
+	return buffer, dest, nil
+}
+
 func (c *trackedPacketConn) WritePacket(buffer *buf.Buffer, dest singM.Socksaddr) error {
 	n := int64(buffer.Len())
-
-	// Apply rate limiting before write
-	if c.limiter != nil {
-		if !c.limiter.AllowN(time.Now(), int(n)) {
-			resv := c.limiter.ReserveN(time.Now(), int(n))
-			if delay := resv.Delay(); delay > 0 {
-				timer := time.NewTimer(delay)
-				defer timer.Stop()
-				select {
-				case <-timer.C:
-					// Tokens available
-				case <-c.ctx.Done():
-					resv.Cancel()
-					return c.ctx.Err()
-				}
-			}
-		}
+	if err := c.waitPacket(n); err != nil {
+		return err
 	}
 
 	err := c.PacketConn.WritePacket(buffer, dest)
-	if err == nil {
+	if err == nil && c.accessFlow != nil && c.tracker.access.Enabled() {
 		c.accessFlow.AddTo(packetAccessTarget(dest), 0, n)
 	}
 	if err == nil && c.us != nil {
@@ -983,6 +1000,7 @@ func (c *trackedPacketConn) WritePacket(buffer *buf.Buffer, dest singM.Socksaddr
 
 func (c *trackedPacketConn) Close() error {
 	if c.closed.CompareAndSwap(false, true) {
+		c.sniffDest.Store(nil)
 		if c.account != nil {
 			c.account.removeConn(c.sourceIP)
 		}
@@ -991,57 +1009,82 @@ func (c *trackedPacketConn) Close() error {
 	return c.PacketConn.Close()
 }
 
-func (c *trackedPacketConn) makeCountFunc(counter *atomic.Int64, upload bool) N.CountFunc {
-	// Unwrap callbacks carry bytes only, not a proven per-packet destination.
-	countAccess := func(n int64) {
-		if upload {
-			c.accessFlow.Add(n, 0)
-		} else {
-			c.accessFlow.Add(0, n)
-		}
+// UDP datagrams are indivisible. Cap only the token charge, keeping the
+// original payload length for both forwarding and billing.
+func (c *trackedPacketConn) waitPacket(n int64) error {
+	if c.limiter == nil || n <= 0 {
+		return nil
 	}
-	if c.limiter == nil {
-		return func(n int64) { c.tracker.countTraffic(c.us, c.userID, n, upload); countAccess(n) }
+	charge := int(min(n, int64(c.limiter.Burst())))
+	if charge <= 0 || c.limiter.AllowN(time.Now(), charge) {
+		return nil
 	}
-	return func(n int64) {
-		c.tracker.countTraffic(c.us, c.userID, n, upload)
-		countAccess(n)
-		// Non-blocking rate limiting with context cancellation
-		if !c.limiter.AllowN(time.Now(), int(n)) {
-			resv := c.limiter.ReserveN(time.Now(), int(n))
-			if delay := resv.Delay(); delay > 0 {
-				timer := time.NewTimer(delay)
-				defer timer.Stop()
-				select {
-				case <-timer.C:
-					// Tokens available
-				case <-c.ctx.Done():
-					resv.Cancel()
-				}
-			}
-		}
+	now := time.Now()
+	resv := c.limiter.ReserveN(now, charge)
+	if !resv.OK() { // The burst can change concurrently.
+		return nil
+	}
+	delay := resv.DelayFrom(now)
+	if delay == rate.InfDuration {
+		resv.CancelAt(now)
+		return nil
+	}
+	if delay <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-c.ctx.Done():
+		resv.Cancel()
+		return c.ctx.Err()
 	}
 }
 
+func (c *trackedPacketConn) makeCountFunc(upload bool) N.CountFunc {
+	return func(n int64) {
+		c.tracker.countTraffic(c.us, c.userID, n, upload)
+		_ = c.waitPacket(n)
+	}
+}
+
+// sing v0.8 checks PacketReadCounter even on non-replaceable readers. Hide
+// both counter interfaces on the copy path, so every packet goes through the
+// tracked methods exactly once. Keep Upstream for headroom/MTU discovery.
+type packetCopyConn interface {
+	N.PacketConn
+	N.PacketReadWaitCreator
+}
+
+type packetCopyView struct{ packetCopyConn }
+
+func (v packetCopyView) Upstream() any { return v.packetCopyConn }
+
 func (c *trackedPacketConn) UnwrapPacketReader() (N.PacketReader, []N.CountFunc) {
+	if !c.ReaderReplaceable() {
+		return packetCopyView{c}, nil
+	}
 	if c.us == nil {
 		return c.PacketConn, nil
 	}
-	return c.PacketConn, []N.CountFunc{c.makeCountFunc(&c.us.upload, true)}
+	return c.PacketConn, []N.CountFunc{c.makeCountFunc(true)}
 }
 
 func (c *trackedPacketConn) UnwrapPacketWriter() (N.PacketWriter, []N.CountFunc) {
+	if c.accessFlow != nil {
+		return packetCopyView{c}, nil
+	}
 	if c.us == nil {
 		return c.PacketConn, nil
 	}
-	return c.PacketConn, []N.CountFunc{c.makeCountFunc(&c.us.download, false)}
+	return c.PacketConn, []N.CountFunc{c.makeCountFunc(false)}
 }
 
-func (c *trackedPacketConn) Upstream() any {
-	if c.accessFlow == nil {
-		return c.PacketConn
-	}
-	return &packetAccessUpstream{PacketConn: c.PacketConn, flow: c.accessFlow}
-}
-func (c *trackedPacketConn) ReaderReplaceable() bool { return true }
-func (c *trackedPacketConn) WriterReplaceable() bool { return true }
+func (c *trackedPacketConn) Upstream() any           { return c.PacketConn }
+func (c *trackedPacketConn) ReaderReplaceable() bool { return c.accessFlow == nil }
+
+// sing unwraps replaceable writers before checking PacketWriteCounter, which
+// would bypass billing and throttling even on the counter-only path.
+func (c *trackedPacketConn) WriterReplaceable() bool { return false }

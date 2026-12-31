@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/micah123321/mi-node/internal/access"
 	"github.com/micah123321/mi-node/internal/config"
@@ -20,6 +21,7 @@ import (
 	"github.com/sagernet/sing/common/bufio"
 	singM "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+	"golang.org/x/time/rate"
 )
 
 func accessTotals(s access.Snapshot) (u, d int64) {
@@ -104,7 +106,7 @@ func TestAccessTCPDirectAndRealOptimizedCopyCountOnce(t *testing.T) {
 	}
 }
 
-func TestAccessUDPPerPacketAndUnwrapUnknown(t *testing.T) {
+func TestAccessUDPPerPacketAndUnwrap(t *testing.T) {
 	ct := accessTracker()
 	domain := singM.Socksaddr{Fqdn: "dns.example", Port: 53}
 	ip := singM.Socksaddr{Addr: netip.MustParseAddr("192.0.2.8"), Port: 443}
@@ -139,20 +141,13 @@ func TestAccessUDPPerPacketAndUnwrapUnknown(t *testing.T) {
 			t.Fatalf("unexpected destination %+v", e)
 		}
 	}
-	_, read := N.UnwrapCountPacketReader(conn, nil)
-	_, write := N.UnwrapCountPacketWriter(conn, nil)
-	for _, fn := range read {
-		fn(7)
+	reader, read := N.UnwrapCountPacketReader(conn, nil)
+	writer, write := N.UnwrapCountPacketWriter(conn, nil)
+	if len(read) != 0 || len(write) != 0 || reader == base || writer == base {
+		t.Fatal("packet copy bypasses tracking or counts packets twice")
 	}
-	for _, fn := range write {
-		fn(11)
-	}
-	unknown := ct.access.Drain()
-	if len(unknown.Entries) != 1 || unknown.Entries[0].Domain != "" || unknown.Entries[0].IP != "" || unknown.Entries[0].Port != 0 || unknown.Entries[0].DomainSource != "unknown" {
-		t.Fatalf("unwrap guessed destination %+v", unknown)
-	}
-	if u, d := accessTotals(unknown); u != 7 || d != 11 {
-		t.Fatalf("unwrap bytes %d/%d", u, d)
+	if raw, _, _ := ct.GetUserTraffic(); raw[123] != [2]int64{8, 4} {
+		t.Fatalf("packet billing %+v", raw)
 	}
 	conn.Close()
 }
@@ -172,16 +167,163 @@ func TestAccessUDPActualOptimizedCopy(t *testing.T) {
 	if u, d := accessTotals(s); u != 6 || d != 6 {
 		t.Fatalf("optimized packet count %d/%d", u, d)
 	}
-	if len(s.Entries) != 1 || s.Entries[0].DomainSource != "unknown" || s.Entries[0].Domain != "" {
-		t.Fatalf("optimized packet guessed %+v", s)
+	if len(s.Entries) != 1 || s.Entries[0].DomainSource != "request" || s.Entries[0].Domain != addr.Fqdn || s.Entries[0].Port != 53 {
+		t.Fatalf("optimized packet lost destination %+v", s)
 	}
-	// Preserve the pre-existing sing upstream billing path: read counter runs,
-	// writer is unwrapped before its billing/limiter callback is consulted.
-	if raw, _, _ := ct.GetUserTraffic(); raw[123] != [2]int64{6, 0} {
-		t.Fatalf("upstream billing behavior changed %+v", raw)
+	if raw, _, _ := ct.GetUserTraffic(); raw[123] != [2]int64{6, 6} {
+		t.Fatalf("packet billing %+v", raw)
 	}
 	trackedSource.Close()
 	trackedSink.Close()
+}
+
+type accessWaitSource struct{ accessPacketConn }
+
+func (s *accessWaitSource) CreateReadWaiter() (N.PacketReadWaiter, bool) {
+	return &accessPacketWaiter{source: s}, true
+}
+
+type accessPacketWaiter struct {
+	source      *accessWaitSource
+	initialized bool
+}
+
+func (w *accessPacketWaiter) InitializeReadWaiter(N.ReadWaitOptions) bool {
+	w.initialized = true
+	return false
+}
+
+func (w *accessPacketWaiter) WaitReadPacket() (*buf.Buffer, singM.Socksaddr, error) {
+	if !w.initialized {
+		return nil, singM.Socksaddr{}, errors.New("native waiter not initialized")
+	}
+	s := w.source
+	if len(s.packets) == 0 {
+		return nil, singM.Socksaddr{}, io.EOF
+	}
+	b, dest := buf.As(s.packets[0]), s.dests[0]
+	s.packets, s.dests = s.packets[1:], s.dests[1:]
+	return b, dest, nil
+}
+
+type accessPacketSink struct {
+	payload []byte
+	dest    singM.Socksaddr
+}
+
+func (s *accessPacketSink) WritePacket(b *buf.Buffer, dest singM.Socksaddr) error {
+	s.payload, s.dest = bytes.Clone(b.Bytes()), dest
+	b.Release()
+	return nil
+}
+
+func TestAccessUDPNativeWaiterLargePacket(t *testing.T) {
+	payload := bytes.Repeat([]byte("0123456789abcdef"), 2048) // 32 KiB
+	dest := singM.ParseSocksaddr("192.0.2.42:443")
+	for _, enabled := range []bool{false, true} {
+		ct := accessTracker()
+		ct.access.Configure(access.Config{Enabled: enabled})
+		lim := rate.NewLimiter(0, 65536)
+		ct.SetSpeedLimitFunc(func(string) *rate.Limiter { return lim })
+		source := &accessWaitSource{accessPacketConn{dests: []singM.Socksaddr{dest}, packets: [][]byte{payload}}}
+		conn := ct.RoutedPacketConnection(t.Context(), source, accessMetadata(), nil, nil)
+		sink := &accessPacketSink{}
+		n, err := bufio.CopyPacket(sink, conn)
+		conn.Close()
+		if !errors.Is(err, io.EOF) || n != int64(len(payload)) || sink.dest != dest || !bytes.Equal(sink.payload, payload) {
+			t.Fatalf("enabled=%v copied %d bytes to %v, err=%v", enabled, n, sink.dest, err)
+		}
+		if raw, _, _ := ct.GetUserTraffic(); raw[123] != [2]int64{n, 0} || lim.Tokens() != float64(65536-n) {
+			t.Fatalf("enabled=%v billing=%v tokens=%v", enabled, raw, lim.Tokens())
+		}
+		rows := ct.access.Drain().Entries
+		if enabled && (len(rows) != 1 || rows[0].IP != dest.Addr.String() || rows[0].Upload != n) || !enabled && len(rows) != 0 {
+			t.Fatalf("enabled=%v access=%+v", enabled, rows)
+		}
+	}
+}
+
+func TestAccessUDPCopyBillingAndRateLimit(t *testing.T) {
+	domain := singM.Socksaddr{Fqdn: "dns.example", Port: 53}
+	ip := singM.Socksaddr{Addr: netip.MustParseAddr("192.0.2.8"), Port: 443}
+	for _, enabled := range []bool{false, true} {
+		ct := accessTracker()
+		ct.access.Configure(access.Config{Enabled: enabled})
+		lim := rate.NewLimiter(0, 100)
+		ct.SetSpeedLimitFunc(func(string) *rate.Limiter { return lim })
+		up := &accessPacketConn{dests: []singM.Socksaddr{domain, ip}, packets: [][]byte{[]byte("abc"), []byte("12345")}}
+		down := &accessPacketConn{dests: []singM.Socksaddr{ip, domain}, packets: [][]byte{[]byte("down"), []byte("ok")}}
+		conn := ct.RoutedPacketConnection(context.Background(), up, accessMetadata(), nil, nil)
+		if n, err := bufio.CopyPacket(&accessPacketConn{}, conn); n != 8 || !errors.Is(err, io.EOF) || lim.Tokens() != 92 {
+			t.Fatalf("enabled=%v upload=%d err=%v tokens=%v", enabled, n, err, lim.Tokens())
+		}
+		if n, err := bufio.CopyPacket(conn, down); n != 6 || !errors.Is(err, io.EOF) || lim.Tokens() != 86 {
+			t.Fatalf("enabled=%v download=%d err=%v tokens=%v", enabled, n, err, lim.Tokens())
+		}
+		conn.Close()
+		if raw, _, _ := ct.GetUserTraffic(); raw[123] != [2]int64{8, 6} {
+			t.Fatalf("enabled=%v billing=%v", enabled, raw)
+		}
+		rows := ct.access.Drain().Entries
+		if !enabled {
+			if len(rows) != 0 {
+				t.Fatalf("disabled access collected packets %+v", rows)
+			}
+			continue
+		}
+		if len(rows) != 2 {
+			t.Fatalf("packet destinations %+v", rows)
+		}
+		for _, e := range rows {
+			switch {
+			case e.Domain == domain.Fqdn && e.Port == 53 && e.Upload == 3 && e.Download == 2:
+			case e.IP == ip.Addr.String() && e.Port == 443 && e.Upload == 5 && e.Download == 4:
+			default:
+				t.Fatalf("incorrect packet destination or bytes %+v", e)
+			}
+		}
+	}
+}
+
+func TestAccessUDPOversizedPacketRateLimit(t *testing.T) {
+	const size = 4096
+	for _, path := range []string{"read", "write", "counter"} {
+		t.Run(path, func(t *testing.T) {
+			ct := accessTracker()
+			lim := rate.NewLimiter(0, 8)
+			ct.SetSpeedLimitFunc(func(string) *rate.Limiter { return lim })
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			dest := accessMetadata().Destination
+			base := &accessPacketConn{dests: []singM.Socksaddr{dest}, packets: [][]byte{make([]byte, size)}}
+			conn := ct.RoutedPacketConnection(ctx, base, accessMetadata(), nil, nil).(*trackedPacketConn)
+			defer conn.Close()
+			want := [2]int64{size, 0}
+			switch path {
+			case "read":
+				b := buf.NewPacket()
+				defer b.Release()
+				if _, err := conn.ReadPacket(b); err != nil || b.Len() != size {
+					t.Fatalf("oversized read len=%d err=%v", b.Len(), err)
+				}
+			case "write":
+				want = [2]int64{0, size}
+				if err := conn.WritePacket(buf.As(make([]byte, size)), dest); err != nil {
+					t.Fatal(err)
+				}
+			case "counter":
+				conn.makeCountFunc(true)(size)
+			}
+			// With the zero-rate bucket now empty, even a valid-sized
+			// reservation can yield InfDuration. Never arm that timer.
+			if err := conn.waitPacket(size); err != nil || ctx.Err() != nil {
+				t.Fatalf("exhausted limiter blocked: %v (context: %v)", err, ctx.Err())
+			}
+			if raw, _, _ := ct.GetUserTraffic(); ctx.Err() != nil || raw[123] != want || lim.Tokens() != 0 {
+				t.Fatalf("oversized packet err=%v billing=%v tokens=%v", ctx.Err(), raw, lim.Tokens())
+			}
+		})
+	}
 }
 
 func TestAccessResolutionUsesOnlyOneAddressForOriginalHost(t *testing.T) {

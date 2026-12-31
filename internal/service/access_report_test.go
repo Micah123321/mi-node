@@ -38,6 +38,31 @@ func destinationEntry(uid int, u, d int64) access.Entry {
 	return access.Entry{UserID: uid, Domain: "video.example", Port: 443, Network: "tcp", DomainSource: "request", BucketAt: now / 300 * 300, FirstSeen: now, LastSeen: now, Upload: u, Download: d, Connections: 1}
 }
 
+func TestAccessPromotionBudgetAndResolvedDestination(t *testing.T) {
+	s := reportService(controlplane.NewPanelControlPlane(config.PanelConfig{}, config.WSConfig{}, config.KernelConfig{}))
+	k := &accessTestKernel{fakeDebugKernel: fakeDebugKernel{name: "xray"}}
+	s.kernel = k
+	s.configureAccess(&model.NodeSpec{AccessLog: &access.Config{Enabled: true, MaxEntries: 1}})
+	c := access.NewCollector(k.config)
+	c.NewFlow(1, access.Target{IP: "192.0.2.1", Network: "tcp", Port: 80}).Add(3, 5)
+	flow := c.NewFlow(1, access.Target{Domain: "cdn.example", DomainSource: "request", Network: "tcp", Port: 443})
+	flow.Add(4096, 0)
+	flow.SetResolvedIP("192.0.2.2")
+	flow.Add(0, 1<<30)
+	k.snapshot = c.Drain()
+	r := s.prepareAccessReport("billing-cdn", map[int][2]int64{1: {4099, (1 << 30) + 5}})
+	if r == nil || r.Coverage != "partial" || r.DroppedEntries != 1 || len(r.Entries) != 2 || len(s.accessPending) != 0 {
+		t.Fatalf("report: %+v", r)
+	}
+	if err := validateAccessReport(*r); err != nil {
+		t.Fatal(err)
+	}
+	heavy, unknown := r.Entries[0], r.Entries[1]
+	if heavy.Domain != "cdn.example" || heavy.IP != "192.0.2.2" || heavy.DomainSource != "request" || heavy.Upload != 4096 || heavy.Download != 1<<30 || heavy.Connections != 1 || unknown.DomainSource != "unknown" || unknown.Upload != 3 || unknown.Download != 5 {
+		t.Fatalf("reconciliation %+v", r.Entries)
+	}
+}
+
 func TestAccessBudgetsCarryExcessAndRepresentMissingBytes(t *testing.T) {
 	s := reportService(controlplane.NewPanelControlPlane(config.PanelConfig{}, config.WSConfig{}, config.KernelConfig{}))
 	k := &accessTestKernel{fakeDebugKernel: fakeDebugKernel{name: "sing-box"}, snapshot: access.Snapshot{Entries: []access.Entry{destinationEntry(1, 100, 200)}}}

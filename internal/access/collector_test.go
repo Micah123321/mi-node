@@ -78,6 +78,63 @@ func TestCollectorSlicesLiveFlowAndKeepsDisabledTail(t *testing.T) {
 	}
 }
 
+func TestCollectorConcurrentDialsKeepOwnTimeRanges(t *testing.T) {
+	for _, resolveLast := range []bool{false, true} {
+		t.Run(fmt.Sprintf("resolveLast=%t", resolveLast), func(t *testing.T) {
+			c := NewCollector(Config{Enabled: true, MaxEntries: 3})
+			at := int64(910)
+			c.now = func() time.Time { return time.Unix(at, 0) }
+			target := Target{Domain: "cdn.example", DomainSource: "request", Network: "tcp", Port: 443}
+			a, b, last := c.NewFlow(1, target), c.NewFlow(1, target), c.NewFlow(1, target)
+			a.Add(10, 0)
+			at = 920
+			last.Add(20, 0)
+			at = 930
+			b.Add(30, 0)
+			at = 940
+			last.Add(0, 21)
+			at = 950
+			b.Add(0, 31)
+			at = 960
+			a.Add(0, 11)
+
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			for ip, flow := range map[string]*Flow{"192.0.2.1": a, "192.0.2.2": b} {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					<-start
+					flow.SetResolvedIP(ip)
+				}()
+			}
+			close(start)
+			wg.Wait()
+			lastIP := ""
+			if resolveLast {
+				lastIP = "192.0.2.3"
+				last.SetResolvedIP(lastIP)
+			}
+
+			s := c.Drain()
+			want := map[string][4]int64{
+				"192.0.2.1": {910, 960, 10, 11},
+				"192.0.2.2": {930, 950, 30, 31},
+				lastIP:      {920, 940, 20, 21},
+			}
+			for _, e := range s.Entries {
+				if [4]int64{e.FirstSeen, e.LastSeen, e.Upload, e.Download} != want[e.IP] || e.Connections != 1 || e.BucketAt != 900 {
+					t.Fatalf("incorrect split for %q: %+v, want %v", e.IP, e, want[e.IP])
+				}
+				delete(want, e.IP)
+			}
+			if len(want) != 0 || s.DroppedEntries != 0 {
+				t.Fatalf("missing rows %v, snapshot %+v", want, s)
+			}
+		})
+	}
+}
+
 func TestCollectorClockRollbackWithinBucket(t *testing.T) {
 	c := NewCollector(Config{Enabled: true, BucketSeconds: 300})
 	at := int64(950)

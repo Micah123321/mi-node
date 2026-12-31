@@ -136,6 +136,9 @@ func (h *accessOutboundHandler) Dispatch(ctx context.Context, link *transport.Li
 	if flow, ok := ctx.Value(accessFlowKey{}).(*access.Flow); ok {
 		target := routedAccessTarget(ctx)
 		flow.SetTarget(target)
+		if target.Domain != "" && target.IP == "" {
+			ctx = directDialContext(ctx, h.Handler, flow)
+		}
 		link.Writer = wrapAccessWriter(link.Writer, flow, target, false)
 	}
 	h.Handler.Dispatch(ctx, link)
